@@ -44,13 +44,14 @@ class Type:
 
 
 class TVar(Type):
-    __slots__ = ("id", "instance")
+    __slots__ = ("id", "instance", "eq_required")
     _next_id = 0
 
     def __init__(self) -> None:
         TVar._next_id += 1
         self.id = TVar._next_id
         self.instance: Optional[Type] = None
+        self.eq_required = False
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"t{self.id}"
@@ -134,20 +135,103 @@ class TSum(TRecord):
 
 
 class TAdt(TCon):
-    """A monomorphic recursive ADT.  ``layout`` is chosen from its fields."""
-    __slots__ = ("variants", "params", "layout")
+    """A nominal recursive ADT.
 
-    def __init__(self, name: str, variants, params=()) -> None:
+    ``params`` are the declared type-parameter names; a schema has no
+    ``args``, while an instantiated use (for example ``Box<Int>``) carries the
+    argument types.  Fields live on the schema and are substituted on demand,
+    so recursive instantiations do not need an infinite expansion.
+    """
+    __slots__ = ("_variants", "params", "layout", "args", "param_vars",
+                 "_schema")
+
+    def __init__(self, name: str, variants, params=(), args=(),
+                 param_vars=(), schema=None) -> None:
         super().__init__(name)
-        self.variants = tuple(variants)
+        self._variants = tuple(variants)
         self.params = tuple(params)
         self.layout = "boxed"
+        self.args = tuple(args)
+        self.param_vars = tuple(param_vars)
+        self._schema = schema
+
+    @property
+    def variants(self):
+        return self._schema.variants if self._schema is not None else self._variants
+
+    @variants.setter
+    def variants(self, value) -> None:
+        self._variants = tuple(value)
+
+    def _fields(self, fields):
+        if not self.args:
+            return fields
+        mapping = {v: a for v, a in zip(self.param_vars, self.args)}
+        return tuple((fname, _subst_type(ftype, mapping))
+                     for fname, ftype in fields)
 
     def variant(self, name: str):
         for variant, tag, fields in self.variants:
             if variant == name:
-                return tag, fields
+                return tag, self._fields(fields)
         return None
+
+
+def _subst_type(t: Type, mapping: Dict[Type, Type]) -> Type:
+    """Substitute ADT parameters in a field type."""
+    t = prune(t)
+    if isinstance(t, (TVar, TNumVar)):
+        return mapping.get(t, t)
+    if isinstance(t, TList):
+        return TList(_subst_type(t.elem, mapping))
+    if isinstance(t, TArrayG):
+        return TArrayG(_subst_type(t.elem, mapping))
+    if isinstance(t, TFun):
+        return TFun(_subst_type(t.arg, mapping),
+                    _subst_type(t.ret, mapping))
+    if isinstance(t, TAdt):
+        if t._schema is not None:
+            return instantiate_adt(
+                t._schema, tuple(_subst_type(a, mapping) for a in t.args))
+        if t.params:
+            args = tuple(mapping.get(v, v) for v in t.param_vars)
+            return instantiate_adt(t, args)
+    return t
+
+
+def instantiate_adt(schema: "TAdt", args) -> "TAdt":
+    """Return a concrete application of an ADT schema."""
+    args = tuple(args)
+    if not schema.params:
+        if args:
+            raise TypeError_(
+                f"data type '{schema.name}' takes no type arguments")
+        return schema
+    if len(args) != len(schema.params):
+        raise TypeError_(
+            f"data type '{schema.name}' expects {len(schema.params)} type "
+            f"argument(s), got {len(args)}")
+    return TAdt(schema.name, (), schema.params, args, schema.param_vars,
+                schema)
+
+
+def _split_type_args(text: str) -> List[str]:
+    """Split top-level type arguments in ``A<B<C>, D>``."""
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(text):
+        if ch in "<([":
+            depth += 1
+        elif ch in ">)]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:i].strip())
+            start = i + 1
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
 
 class TList(Type):
@@ -213,14 +297,57 @@ def prune(t: Type) -> Type:
     return t
 
 
+_EQ_SCALARS = {"Int", "Float", "Bool", "String"}
+
+
+def eq_type(t: Type) -> bool:
+    """Whether ``==`` has well-defined structural semantics for *t*."""
+    t = prune(t)
+    if isinstance(t, TVar):
+        return True
+    if isinstance(t, TNumVar):
+        return True
+    if isinstance(t, TEnum):
+        return True
+    if isinstance(t, TCon):
+        return t.name in _EQ_SCALARS
+    if isinstance(t, TList):
+        return eq_type(t.elem)
+    return False
+
+
+def require_eq_type(t: Type) -> None:
+    """Mark/witness *t* as Eq, rejecting unsupported types."""
+    t = prune(t)
+    if isinstance(t, TVar):
+        t.eq_required = True
+        return
+    if isinstance(t, TNumVar):
+        return
+    if isinstance(t, TList):
+        require_eq_type(t.elem)
+        return
+    if isinstance(t, TEnum):
+        return
+    if isinstance(t, TCon) and t.name in _EQ_SCALARS:
+        return
+    raise UnifyError(
+        f"== is not structural for {show_type(t)}; equality is supported for "
+        f"Int, Float, Bool, String, enums and lists of Eq values")
+
+
 def occurs(v: Type, t: Type) -> bool:
     t = prune(t)
     if t is v:
         return True
     if isinstance(t, TList):
         return occurs(v, t.elem)
+    if isinstance(t, TArrayG):
+        return occurs(v, t.elem)
     if isinstance(t, TFun):
         return occurs(v, t.arg) or occurs(v, t.ret)
+    if isinstance(t, TAdt):
+        return any(occurs(v, a) for a in t.args)
     return False
 
 
@@ -238,11 +365,19 @@ def unify(a: Type, b: Type) -> None:
     if isinstance(a, TVar):
         if occurs(a, b):
             raise UnifyError(f"cannot construct infinite type: t{a.id} = {show_type(b)}")
+        if a.eq_required:
+            require_eq_type(b)
+        if isinstance(b, TVar):
+            b.eq_required = b.eq_required or a.eq_required
         a.instance = b
         return
     if isinstance(b, TVar):
         if occurs(b, a):
             raise UnifyError(f"cannot construct infinite type: t{b.id} = {show_type(a)}")
+        if b.eq_required:
+            require_eq_type(a)
+        if isinstance(a, TVar):
+            a.eq_required = a.eq_required or b.eq_required
         b.instance = a
         return
     if isinstance(a, TNumVar):
@@ -260,6 +395,17 @@ def unify(a: Type, b: Type) -> None:
             return
         raise UnifyError(
             f"numeric operator expects Int or Float, got {show_type(a)}")
+    if isinstance(a, TAdt) and isinstance(b, TAdt):
+        if a.name != b.name:
+            raise UnifyError(f"expected {show_type(a)}, got {show_type(b)}")
+        if len(a.args) != len(b.args):
+            raise UnifyError(f"expected {show_type(a)}, got {show_type(b)}")
+        for x, y in zip(a.args, b.args):
+            unify(x, y)
+        return
+    if isinstance(a, TArrayG) and isinstance(b, TArrayG):
+        unify(a.elem, b.elem)
+        return
     if isinstance(a, TCon) and isinstance(b, TCon):
         if a.name != b.name:
             raise UnifyError(f"expected {a.name}, got {b.name}")
@@ -284,6 +430,9 @@ def free_type_vars(t: Type, out: Optional[Set[Type]] = None) -> Set[Type]:
         free_type_vars(t.elem, out)
     elif isinstance(t, TArrayG):
         free_type_vars(t.elem, out)
+    elif isinstance(t, TAdt):
+        for a in t.args:
+            free_type_vars(a, out)
     elif isinstance(t, TFun):
         free_type_vars(t.arg, out)
         free_type_vars(t.ret, out)
@@ -301,6 +450,9 @@ def default_numeric(t: Type) -> None:
         default_numeric(t.elem)
     elif isinstance(t, TArrayG):
         default_numeric(t.elem)
+    elif isinstance(t, TAdt):
+        for a in t.args:
+            default_numeric(a)
     elif isinstance(t, TFun):
         default_numeric(t.arg)
         default_numeric(t.ret)
@@ -310,7 +462,7 @@ def parse_type_annotation(text: str, loc=None,
                           known_enums: Optional[Set[str]] = None,
                           known_records: Optional[Dict[str, "TRecord"]] = None,
                           known_adts: Optional[Dict[str, "TAdt"]] = None,
-                          known_params: Optional[Set[str]] = None) -> Type:
+                          known_params: Optional[object] = None) -> Type:
     text = text.strip()
     if text.startswith("[") and text.endswith("]"):
         return TList(parse_type_annotation(text[1:-1], loc, known_enums,
@@ -342,12 +494,25 @@ def parse_type_annotation(text: str, loc=None,
         # Any other element type uses the boxed generic Array<T>.
         return TArrayG(inner)
     if "<" in text:
-        base = text.split("<", 1)[0].strip()
+        base, _, rest = text.partition("<")
+        base = base.strip()
+        rest = rest.strip()
+        if rest.endswith(">"):
+            rest = rest[:-1]
         if known_adts is not None and base in known_adts:
-            return known_adts[base]
+            schema = known_adts[base]
+            arg_texts = _split_type_args(rest)
+            args = [parse_type_annotation(
+                        a, loc, known_enums, known_records, known_adts,
+                        known_params)
+                    for a in arg_texts]
+            try:
+                return instantiate_adt(schema, args)
+            except TypeError_ as exc:
+                raise TypeError_(exc.message, loc) from None
     if known_params is not None and text in known_params:
-        # Erased generic parameter: value is stored boxed and the argument
-        # position is unconstrained until proper monomorphization lands.
+        if isinstance(known_params, dict):
+            return known_params[text]
         return TVar()
     if text in simple:
         return simple[text]
@@ -356,7 +521,12 @@ def parse_type_annotation(text: str, loc=None,
     if known_records is not None and text in known_records:
         return known_records[text]
     if known_adts is not None and text in known_adts:
-        return known_adts[text]
+        adt = known_adts[text]
+        if adt.params:
+            raise TypeError_(
+                f"generic data type '{text}' needs {len(adt.params)} type "
+                f"argument(s), e.g. '{text}<...>'", loc)
+        return adt
     raise TypeError_(f"unknown type annotation '{text}'", loc)
 
 
@@ -397,7 +567,12 @@ def instantiate(scheme: TScheme) -> Type:
     mapping: Dict[Tuple[str, int], Type] = {}
     for v in scheme.quantified:
         key = (type(v).__name__, v.id)
-        mapping[key] = TNumVar() if isinstance(v, TNumVar) else TVar()
+        if isinstance(v, TNumVar):
+            mapping[key] = TNumVar()
+        else:
+            nv = TVar()
+            nv.eq_required = getattr(v, "eq_required", False)
+            mapping[key] = nv
 
     def copy(t: Type) -> Type:
         t = prune(t)
@@ -409,6 +584,8 @@ def instantiate(scheme: TScheme) -> Type:
             return TArrayG(copy(t.elem))
         if isinstance(t, TFun):
             return TFun(copy(t.arg), copy(t.ret))
+        if isinstance(t, TAdt) and t.args:
+            return instantiate_adt(t._schema, tuple(copy(a) for a in t.args))
         return t
 
     return copy(scheme.type)
@@ -422,6 +599,11 @@ def show_type(t: Type, depth: int = 0) -> str:
         return f"'t{t.id}"
     if isinstance(t, TNumVar):
         return f"'n{t.id}"
+    if isinstance(t, TAdt):
+        if t.args:
+            return (t.name + "<" +
+                    ", ".join(show_type(a, depth + 1) for a in t.args) + ">")
+        return t.name
     if isinstance(t, TCon):
         return t.name
     if isinstance(t, TList):
@@ -487,8 +669,12 @@ def primitive_scheme(name: str, mapping: Optional[Dict[str, Type]] = None) -> TS
     if name in ("+", "⊕", "-", "⊖", "*", "⊗", "/", "⊘", "%", "⊙"):
         return _numeric(lambda n: tfun([n, n], n))
     if name in ("==", "≡"):
-        # Polymorphic structural equality (ints, floats, bools, strings, lists).
-        return _forall(lambda m: tfun([m["a"], m["a"]], TBOOL))
+        # Equality is constrained: the type variable is marked Eq and may only
+        # unify with scalar/string/enum/list-of-Eq types.  Unsupported types
+        # (records, ADTs, functions, arrays) are rejected at the call site.
+        a = TVar()
+        a.eq_required = True
+        return TScheme(tfun([a, a], TBOOL), {a})
     if name in ("<", "≺", "<=", "≼", ">", "≻", ">=", "≽"):
         return _numeric(lambda n: tfun([n, n], TBOOL))
     if name in ("not", "and", "or"):
@@ -803,15 +989,19 @@ class Inferencer:
                     f"must define each type once)", getattr(d, "loc", None))
             seen_data.add(d.name)
             self.data_params.update(d.params)
-            self.adt_schemas[d.name] = TAdt(d.name, (), tuple(d.params))
+            param_vars = {p: TVar() for p in d.params}
+            self.adt_schemas[d.name] = TAdt(
+                d.name, (), tuple(d.params), (), tuple(param_vars[p] for p in d.params))
         for d in data_decls:
+            schema = self.adt_schemas[d.name]
+            param_map = {p: v for p, v in zip(schema.params, schema.param_vars)}
             variants = []
             for tag, v in enumerate(d.variants):
                 fields = []
                 for f in v.fields:
                     ft = parse_type_annotation(
                         f.type_text, f.loc, self.enum_names, {},
-                        self.adt_schemas, self.data_params)
+                        self.adt_schemas, param_map)
                     fields.append((f.name, ft))
                 variants.append((v.name, tag, tuple(fields)))
             adt = self.adt_schemas[d.name]
@@ -956,6 +1146,20 @@ class Inferencer:
         node.type = t
         return t
 
+    def _infer_equality(self, node: App,
+                        env: Dict[int, TScheme]) -> Type:
+        if len(node.args) != 2:
+            raise TypeError_(
+                f"'==' expects 2 arguments, got {len(node.args)}", node.loc)
+        left = self.infer(node.args[0], env)
+        right = self.infer(node.args[1], env)
+        try:
+            unify(left, right)
+            require_eq_type(left)
+        except UnifyError as exc:
+            raise TypeError_(exc.message, node.loc) from None
+        return TBOOL
+
     def _infer_array_prim(self, node: App,
                           env: Dict[int, TScheme]) -> Type:
         name = node.func.binding.name
@@ -982,6 +1186,17 @@ class Inferencer:
                     node.args[0].loc) from None
             return _array_of_type(arg_types[1])
         arr = prune(arg_types[0])
+        if isinstance(arr, (TVar, TNumVar)):
+            # An unannotated higher-order parameter can still be array-polymorphic:
+            # infer Array<a> instead of rejecting the operation outright.
+            elem = TVar()
+            try:
+                unify(arr, TArrayG(elem))
+            except UnifyError:
+                raise TypeError_(
+                    f"array operation requires an Array, got {show_type(arr)}",
+                    node.args[0].loc) from None
+            arr = prune(arr)
         elem = _array_elem_type(arr, node.args[0].loc)
         if name == "array-length":
             return TINT
@@ -1005,9 +1220,14 @@ class Inferencer:
 
     def _infer(self, node: Node, env: Dict[int, TScheme]) -> Type:
         if isinstance(node, DataCtor):
-            adt = self.adt_schemas.get(node.data_name)
-            if adt is None:
+            schema = self.adt_schemas.get(node.data_name)
+            if schema is None:
                 raise TypeError_(f"unknown data type '{node.data_name}'", node.loc)
+            if schema.params:
+                adt = instantiate_adt(
+                    schema, tuple(TVar() for _ in schema.params))
+            else:
+                adt = schema
             info = adt.variant(node.variant)
             if info is None:
                 raise TypeError_(f"unknown data variant '{node.variant}'", node.loc)
@@ -1176,6 +1396,10 @@ class Inferencer:
                 return io
             if (isinstance(node.func, Var) and node.func.binding is not None
                     and node.func.binding.kind == PRIM
+                    and node.func.binding.name in ("==", "≡")):
+                return self._infer_equality(node, env)
+            if (isinstance(node.func, Var) and node.func.binding is not None
+                    and node.func.binding.kind == PRIM
                     and node.func.binding.name in ARRAY_PRIMS):
                 return self._infer_array_prim(node, env)
             func_t = self.infer(node.func, env)
@@ -1203,8 +1427,11 @@ class Inferencer:
             subject_t = self.infer(node.subject, env)
             pr = prune(subject_t)
             if isinstance(pr, TAdt):
-                by_name = {variant: (tag, fields)
-                           for variant, tag, fields in pr.variants}
+                by_name = {}
+                for variant, tag, _schema_fields in pr.variants:
+                    info = pr.variant(variant)
+                    if info is not None:
+                        by_name[variant] = info
                 seen = set()
                 tags = []
                 result_t = None

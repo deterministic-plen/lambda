@@ -568,6 +568,16 @@ def check_world_linearity(program: Node) -> int:
         if isinstance(d.value, Borrow):
             fail(f"cannot bind a borrow of a world as '{d.name}'", d.loc)
 
+    # A world parameter must not be retained in a closure either: a closure can
+    # outlive the linear step and would silently alias the world state.
+    for n in walk(program):
+        if isinstance(n, Lam):
+            for cap in getattr(n, "captures", ()):
+                if _is_world(getattr(cap, "type", None)):
+                    fail(
+                        f"a world parameter cannot be captured by a nested "
+                        f"lambda; keep world state linear (use world-clone for "
+                        f"an explicit snapshot)", n.loc)
     for n in walk(program):
         if isinstance(n, App):
             seen = set()
@@ -594,15 +604,29 @@ def check_world_linearity(program: Node) -> int:
                 fail("cannot store a world in a nominal value", n.loc)
 
     # Returning a world parameter without cloning retains the previous state.
+    # Check every branch of the function's tail position, not only a bare
+    # final Var: `if ... then w else w` and `match ... w` are equally aliases.
+    def tail_positions(node: Node):
+        while isinstance(node, Block):
+            node = node.body
+        if isinstance(node, If):
+            yield from tail_positions(node.then)
+            yield from tail_positions(node.else_)
+            return
+        if isinstance(node, Match):
+            for _, arm in node.arms:
+                yield from tail_positions(arm)
+            return
+        yield node
+
     for n in walk(program):
         if not isinstance(n, Lam):
             continue
         param_uids = {b.uid for b in n.param_bindings}
-        tail = n.body
-        while isinstance(tail, Block):
-            tail = tail.body
-        if isinstance(tail, Var) and tail.binding is not None:
-            if tail.binding.uid in param_uids and _is_world(tail.type):
+        for tail in tail_positions(n.body):
+            if (isinstance(tail, Var) and tail.binding is not None
+                    and tail.binding.uid in param_uids
+                    and _is_world(tail.type)):
                 fail(
                     "returning a world parameter without world-clone retains "
                     "the previous state; use world-clone for an explicit "

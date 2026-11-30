@@ -16,6 +16,9 @@ predictable, and fast enough to sit underneath a coordinator such as
 > indexing, `loop`/`recur`, inferred borrows, halting warnings, explicit world
 > objects and a framebuffer GUI library.  Fix status for the current review is
 > tracked in [`docs/PR-COMPLIANCE.md`](docs/PR-COMPLIANCE.md).
+>
+> **New here?** [`documentation.md`](documentation.md) is the short
+> motivation/syntax/example tour.
 
 ```
 source .lambda (+ includes)
@@ -857,6 +860,7 @@ and `.frames.bin` animations; `pi view PATH` is the Pi shortcut.  See
 | `lib/statistics.lambda` | mean, variance, min/max |
 | `lib/list.lambda` | list utilities |
 | `lib/io.lambda` | `io-step(state,event) -> IOOutcome`, tagged `IOResult` |
+| `lib/proof.lambda` | Lambda-only propositional + Peano proof checker (see `docs/proofs.md`) |
 | `lib/prime.lambda` | primality and sieving helpers |
 | `lib/stream.lambda` | binary stream framing |
 | `lib/GUI.lambda` | framebuffer GUI: `canvas`, `Rectangle`, `circle`, `button` |
@@ -926,7 +930,7 @@ item; this checkout has no Git metadata, so the bit cannot be set here).
 ```sh
 python run_tests.py            # run the whole suite (needs PyYAML)
 python run_tests.py --list     # show discovered cases; prints the current count
-python tools/proofcheck.py     # type-system soundness corpus (see docs/proofs.md)
+python run_tests.py tests/proofs # Lambda-only proof assistant corpus (docs/proofs.md)
 python tools/check_examples.py # compile every shipped program
 python tests/gui/check_gui.py  # headless GUI/PPM smoke test
 ```
@@ -949,11 +953,16 @@ deliberately exercise the fallback pass `--allow-dynamic` explicitly.
   sums can be stored in lists and `Array<T>` because they are boxed.
 * No user threads, channels, actors, or general async; parallelism is data
   parallel only.
-* No type classes/generics over constructors; data types are monomorphic at
-  runtime (type parameters are erased/boxed).
-* `match` has a `_` default for literal (Int/Float/Bool/String) matches.
-  Variant matches must still list every variant (PR N1); adding a variant still
-  breaks exhaustive matches by design.
+* No type classes/generics over constructors; type parameters on `data` are
+  checked by the type checker, but are erased at runtime and generic values are
+  boxed.
+* `==` is structural only for `Int`, `Float`, `Bool`, `String`, enums and lists
+  of Eq values.  Comparing records, data values, functions or arrays is now a
+  compile-time error instead of silently comparing ABI handles/identity.
+* `match` has a mandatory `_`/`default` arm for literal
+  (Int/Float/Bool/String) matches.  Variant matches may also use an explicit
+  `_`/`default`; without one they must list every variant, so adding a variant
+  is a breaking change by design.
 * Bigint is a library, not a compiler type.
 * **The CUDA path is not dispatched** (PR 3B): `arrayf-pmap` is lowered to the
   serial inline loop, so `LAMBDA_GPU=1` currently changes nothing.  See

@@ -338,7 +338,10 @@ class Parser:
             body = DataCtor(name, variant.name, tag, args, variant.loc)
             if variant.fields:
                 ctor = Lam([f.name for f in variant.fields], body, variant.loc)
-                ctor.param_annotations = [f.type_text for f in variant.fields]
+                # Data constructors are polymorphic when the data declaration
+                # has parameters; let inference derive the parameter type from
+                # the DataCtor's instantiated field type instead of pinning the
+                # source parameter name as a monomorphic annotation.
                 defs.append(Def(variant.name, ctor, variant.loc))
             else:
                 defs.append(Def(variant.name, body, variant.loc))
@@ -745,7 +748,19 @@ class Parser:
             return f"[{inner}]"
         if tok.kind == "ident":
             self.pop()
-            return tok.value
+            name = tok.value
+            # The lexer keeps an opening angle/name together (`Pair<A`) and
+            # splits the closing `>` onto the final parameter token.  Rejoin
+            # multi-argument annotations such as `Pair<Int, String>`.
+            if "<" in name and not name.endswith(">"):
+                while True:
+                    if self.check("punct", ","):
+                        self.pop()
+                    part = self.expect("ident", what="a type argument")
+                    name += "," + part.value
+                    if part.value.endswith(">"):
+                        break
+            return name
         raise SyntaxErr(
             "expected a type name or [T], "
             f"got '{tok.value}'", tok.loc)

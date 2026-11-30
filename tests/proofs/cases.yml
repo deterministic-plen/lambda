@@ -1,0 +1,14 @@
+description: 'Lambda-only proof assistant corpus and soundness negatives'
+cases:
+- name: proofs
+  source: proofs/proofs.lambda
+  flags:
+  - --no-halt-warnings
+  stdout: |
+    true
+- name: borrow_return_rejected
+  compile_fail: borrowed parameter cannot be returned
+- name: non_exhaustive_match_rejected
+  compile_fail: non-exhaustive match
+- name: duplicate_arm_rejected
+  compile_fail: duplicate match arm

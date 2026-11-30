@@ -1,0 +1,4 @@
+﻿f → (λw: World c: Int. if (== c 0) then w else w)
+w → (world-new 1)
+r → (f w 0)
+(world-length r)

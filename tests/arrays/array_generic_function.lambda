@@ -1,0 +1,3 @@
+﻿f → (λxs: Array<String>. (array-length xs))
+xs → #["a", "b"]
+(f xs)

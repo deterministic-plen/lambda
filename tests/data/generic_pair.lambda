@@ -1,0 +1,5 @@
+﻿data Pair<A, B> = Pair (left: A, right: B)
+
+get-left → (λp: Pair<Int, String>. match p with Pair a b → a)
+p → (Pair 7 "x")
+(get-left p)

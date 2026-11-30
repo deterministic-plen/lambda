@@ -1,0 +1,50 @@
+; proofs.lambda -- the Lambda-only proof-assistant corpus.
+;
+; Run with the normal compiler (the Lambda driver is merely the host):
+;   python lambda.py proofs/proofs.lambda -o proofs/proofs && ./proofs/proofs
+;
+; Expected result: true.  Each claim is evaluated on its finite sample inputs;
+; the feature checks exercise borrows, clone independence, tagged unions,
+; nominal Token products and world snapshots.
+
+include "lib/proof.lambda"
+
+ints → [[0], [1], [2], [-3], [7]]
+pairs → [[0, 0], [1, 2], [5, -4], [-2, 9]]
+triples → [[0, 0, 0], [1, 2, 3], [-2, 4, 7]]
+
+claims → [
+  (Claim "add-zero"
+    (TAdd (TVar 0) (TInt 0)) (TVar 0) ints),
+  (Claim "add-commute"
+    (TAdd (TVar 0) (TVar 1)) (TAdd (TVar 1) (TVar 0)) pairs),
+  (Claim "add-assoc"
+    (TAdd (TAdd (TVar 0) (TVar 1)) (TVar 2))
+    (TAdd (TVar 0) (TAdd (TVar 1) (TVar 2))) triples),
+  (Claim "mul-distributes"
+    (TMul (TVar 0) (TAdd (TVar 1) (TVar 2)))
+    (TAdd (TMul (TVar 0) (TVar 1)) (TMul (TVar 0) (TVar 2))) triples),
+  (Claim "mul-zero"
+    (TMul (TVar 0) (TInt 0)) (TInt 0) ints),
+  (Claim "if-true"
+    (TIf (TInt 1) (TVar 0) (TInt 0)) (TVar 0) ints),
+  (Claim "if-false"
+    (TIf (TInt 0) (TInt 0) (TVar 0)) (TVar 0) ints),
+  (Claim "nested-arith"
+    (TAdd (TMul (TVar 0) (TInt 2)) (TInt 1))
+    (TAdd (TInt 1) (TMul (TInt 2) (TVar 0))) ints)
+]
+
+(and
+  (prove claims)
+  (and
+    (check-borrow "lambda")
+    (and
+      (check-clone 0)
+      (and
+        (check-token 0)
+        (and
+          (check-union)
+          (and
+            (check-world 0)
+            (and (check-props) (check-peano))))))))

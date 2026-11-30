@@ -20,6 +20,7 @@ from lambda_ast import (
 )
 from errors import CompileError
 from parser import OP_CANON, PRIMITIVES
+from typecheck import TFun, prune
 
 IMPURE_PRIMITIVES = {
     "cycle",
@@ -420,6 +421,14 @@ def compute_lambda_purity(program: Node) -> Dict[int, bool]:
             if isinstance(head, Var) and head.binding is not None:
                 b = head.binding
                 if b.pure:
+                    # A function-typed argument passed to a declared-pure
+                    # parameter must itself be provably pure.  Otherwise an
+                    # impure closure can be smuggled through a pure parameter
+                    # and called from a pmap worker (the pure-parameter bypass).
+                    for arg in n.args:
+                        at = prune(arg.type) if arg.type is not None else None
+                        if isinstance(at, TFun) and not callable_pure(arg):
+                            return False
                     return True
                 if b.kind == PRIM:
                     op = OP_CANON.get(b.name)

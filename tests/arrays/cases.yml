@@ -124,3 +124,8 @@ cases:
   stdout: '["2", "1"]
 
     '
+
+- name: array_generic_function
+  stdout: '2
+
+    '

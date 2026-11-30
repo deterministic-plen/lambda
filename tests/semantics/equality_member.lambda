@@ -1,0 +1,2 @@
+﻿include "lib/list.lambda"
+(member 2 [1, 2, 3])

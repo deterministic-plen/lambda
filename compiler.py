@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from typing import Dict, List, Optional, Set, Tuple
 
 from lambda_ast import (
@@ -42,6 +43,131 @@ from typecheck import (
     BOX, F64, I64, TAdt, TArrayG, TCon, TFun, TList, TRecord, TSum, prune,
     rep_of,
 )
+
+_DECL_RE = re.compile(r"^\s*declare\b.*?@([A-Za-z_][A-Za-z0-9_.]*)")
+_EXTERNAL_GLOBAL_RE = re.compile(
+    r"^\s*@([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*external\s+(?:global|constant)\b")
+_SYMBOL_RE = re.compile(r"@([A-Za-z_][A-Za-z0-9_.]*)")
+
+
+def _prune_unused_declarations(module: str) -> str:
+    """Drop runtime declarations/globals the generated module never uses."""
+    lines = module.splitlines(keepends=True)
+    decl_indexes = set()
+    decl_symbols = {}
+    for idx, line in enumerate(lines):
+        m = _DECL_RE.match(line) or _EXTERNAL_GLOBAL_RE.match(line)
+        if m:
+            decl_indexes.add(idx)
+            decl_symbols[idx] = m.group(1)
+    used = set()
+    for idx, line in enumerate(lines):
+        if idx in decl_indexes:
+            continue
+        used.update(_SYMBOL_RE.findall(line))
+    # Type definitions are also emitted unconditionally; keep only types that
+    # occur outside a type-definition line.
+    type_re = re.compile(r"^\s*(%[A-Za-z_][A-Za-z0-9_]*)\s*=\s*type\b")
+    type_indexes = {}
+    for idx, line in enumerate(lines):
+        m = type_re.match(line)
+        if m:
+            type_indexes[idx] = m.group(1).lstrip("%")
+    type_used = set()
+    for idx, line in enumerate(lines):
+        if idx in type_indexes or idx in decl_indexes:
+            continue
+        type_used.update(re.findall(r"%([A-Za-z_][A-Za-z0-9_]*)", line))
+    out = []
+    for idx, line in enumerate(lines):
+        if idx in decl_indexes and decl_symbols[idx] not in used:
+            continue
+        if idx in type_indexes and type_indexes[idx] not in type_used:
+            continue
+        out.append(line)
+    # Drop unreferenced generated definitions too.  Wrappers, environment
+    # destructors and temporary closures can be emitted before the compiler
+    # knows they are unused; without this, even an immediately-applied lambda
+    # leaves wrapper/env-dtor definitions in the module text.
+    text = _prune_unused_definitions("".join(out))
+
+    # Collapse the empty slots left by filtered declarations/global lines.
+    compact = []
+    blank = False
+    for line in text.splitlines():
+        if not line.strip():
+            if blank:
+                continue
+            blank = True
+        else:
+            blank = False
+        compact.append(line)
+    return "\n".join(compact).strip() + "\n"
+
+
+def _prune_unused_definitions(module: str) -> str:
+    """Reachability-based removal of generated LLVM function/global definitions."""
+    lines = module.splitlines(keepends=True)
+    definitions = []  # (start, end inclusive, symbol)
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = re.match(r"^\s*define\b.*?@([A-Za-z_][A-Za-z0-9_.]*)", line)
+        if m:
+            start = i
+            i += 1
+            while i < len(lines) and lines[i].strip() != "}":
+                i += 1
+            end = i
+            definitions.append((start, end, m.group(1)))
+            i += 1
+            continue
+        m = re.match(r"^\s*@([A-Za-z_][A-Za-z0-9_.]*)\s*=", line)
+        if m and "external" not in line:
+            definitions.append((i, i, m.group(1)))
+        i += 1
+    if not definitions:
+        return module
+    defined = {sym: (start, end) for start, end, sym in definitions}
+    # Roots: main plus every symbol mentioned outside a definition.
+    root_symbols = {"main"}
+    for idx, line in enumerate(lines):
+        if any(start <= idx <= end for start, end, _ in definitions):
+            continue
+        root_symbols.update(_SYMBOL_RE.findall(line))
+    kept = set()
+    work = [s for s in root_symbols if s in defined]
+    while work:
+        sym = work.pop()
+        if sym in kept:
+            continue
+        kept.add(sym)
+        start, end = defined[sym]
+        body = "".join(lines[start:end + 1])
+        for ref in _SYMBOL_RE.findall(body):
+            if ref in defined and ref not in kept:
+                work.append(ref)
+    out = []
+    for idx, line in enumerate(lines):
+        remove = False
+        for start, end, sym in definitions:
+            if start == idx and sym not in kept:
+                remove = True
+                break
+        if remove:
+            continue
+        # Skip the body of a removed function/definition that starts earlier.
+        skip = False
+        for start, end, sym in definitions:
+            if start < idx <= end and sym not in kept:
+                skip = True
+                break
+        if skip:
+            continue
+        out.append(line)
+    # Remove the definition line itself if its symbol was not kept.
+    # (The loop above already handles start indexes.)
+    return "".join(out)
 
 def _scalar_array_kind(t) -> Optional[str]:
     """Return 'i'/'f'/'b' when *t* can use a specialized flat array."""
@@ -181,13 +307,14 @@ CMP_OP = {"eq": "eq", "lt": "slt", "le": "sle", "gt": "sgt", "ge": "sge"}
 
 
 class IRBuilder:
-    __slots__ = ("lines", "reg", "label_count", "allocas")
+    __slots__ = ("lines", "reg", "label_count", "allocas", "current_label")
 
     def __init__(self) -> None:
         self.lines: List[str] = []
         self.reg = 0
         self.label_count = 0
         self.allocas: List[str] = []
+        self.current_label: Optional[str] = None
 
     def new_reg(self, prefix: str = "r") -> str:
         name = f"%{prefix}{self.reg}"
@@ -206,6 +333,7 @@ class IRBuilder:
         self.lines.append(text)
 
     def label(self, name: str) -> None:
+        self.current_label = name
         self.lines.append(f"{name}:")
 
     def new_alloca(self, ty: str) -> str:
@@ -458,11 +586,27 @@ class Compiler:
                 head, args = self.flatten_app(n)
                 if isinstance(head, Var) and head.binding is not None \
                         and head.binding.is_function:
-                    arity = len(head.binding.lam.param_bindings) \
-                        if head.binding.lam is not None else 0
+                    lam = head.binding.lam
+                    arity = len(lam.param_bindings) if lam is not None else 0
                     if len(args) < arity:
                         self.value_functions.add(head.binding.uid)
-                    for a in args:
+                    # If the compiler will inline this known higher-order
+                    # helper at the call site, its function arguments do not
+                    # escape and must not force top-level closure creation.
+                    skip_args = set()
+                    if (lam is not None and len(args) == arity
+                            and not any(getattr(lam, "param_borrows", ()) or ())
+                            and self.higher_order_inline_safe(lam)):
+                        param_types = getattr(lam, "param_types", ())
+                        for idx, a in enumerate(args):
+                            pt = prune(param_types[idx]) if idx < len(param_types) else None
+                            if isinstance(pt, TFun) and self.inline_lambda_arg(a) is not None:
+                                skip_args.add(idx)
+                        if not skip_args:
+                            skip_args = set()
+                    for idx, a in enumerate(args):
+                        if idx in skip_args:
+                            continue
                         visit(a)
                     return
                 visit(head)
@@ -593,7 +737,8 @@ class Compiler:
         parts.append("\n; ---- program entry ----")
         parts.append(self.main_text)
         parts.append("\n!0 = !{}")
-        return "\n".join(parts) + "\n"
+        module = "\n".join(parts) + "\n"
+        return _prune_unused_declarations(module)
 
     def _setup_top_level(self, program: Block) -> None:
         for d in self.top_defs:
@@ -2032,19 +2177,22 @@ class Compiler:
         self.moved_uids = set(saved_moved)
         self.cleanup_stack = [list(c) for c in saved_cleanup]
         self.moves_allowed = saved_allowed
-        res = self.new_reg()
         if common == I64:
-            self.emit_inst(f"{res} = load i64, i64* {slot}")
-            return Val(I64, res)
-        if common == F64:
-            self.emit_inst(f"{res} = load double, double* {slot}")
-            return Val(F64, res)
-        if common.startswith("REC:"):
+            ty = "i64"
+            rep = I64
+        elif common == F64:
+            ty = "double"
+            rep = F64
+        elif common.startswith("REC:"):
             ty = self.rep_type(common)
-            self.emit_inst(f"{res} = load {ty}, {ty}* {slot}")
-            return Val(common, res)
-        self.emit_inst(f"{res} = load %Value*, %Value** {slot}")
-        return Val(BOX, res, owned=True)
+            rep = common
+        else:
+            ty = "%Value*"
+            rep = BOX
+        res = self.new_reg()
+        phi_args = ", ".join(f"[ {name}, %{label} ]" for name, label in incoming)
+        self.emit_inst(f"{res} = phi {ty} {phi_args}")
+        return Val(rep, res, owned=(rep == BOX))
 
     def compile_adt_arena_match(self, node: Match, rec: TAdt,
                                 is_tail: bool) -> Optional[Val]:
@@ -2596,24 +2744,17 @@ class Compiler:
             self.moves_allowed = saved_allowed
             return None
 
-        # Non-tail: each arm stores its value in a shared slot and jumps to the
-        # merge block.
+        # Non-tail: each arm contributes an SSA incoming value to a merge phi.
+        # This avoids an alloca/load/store round-trip that mem2reg would only
+        # remove later.
         common = self.node_rep(node)
-        slot_ty = self.rep_type(common)
-        slot = self.builder.new_alloca(slot_ty)
         merge_bb = self.new_label("merge")
+        incoming: List[Tuple[str, str]] = []
 
-        def store_value(val: Val, expr_type) -> None:
+        def store_value(val: Val, expr_type, label: str) -> None:
             val = self.coerce(val, common, expr_type)
-            if common == I64:
-                self.emit_inst(f"store i64 {val.name}, i64* {slot}")
-            elif common == F64:
-                self.emit_inst(f"store double {val.name}, double* {slot}")
-            elif common.startswith("REC:"):
-                ty = self.rep_type(common)
-                self.emit_inst(f"store {ty} {val.name}, {ty}* {slot}")
-            else:
-                self.emit_inst(f"store %Value* {val.name}, %Value** {slot}")
+            current = self.builder.current_label or label
+            incoming.append((val.name, current))
             self.emit_inst(f"br label %{merge_bb}")
 
         current = None
@@ -2631,7 +2772,7 @@ class Compiler:
             tv = self.compile(branch, is_tail=False)
             if tv is None:
                 raise CompileError("if branch produced no value", branch.loc)
-            store_value(tv, branch.type)
+            store_value(tv, branch.type, then_bb)
             current = else_bb
         if current is not None:
             self.builder.label(current)
@@ -2640,26 +2781,29 @@ class Compiler:
         ev = self.compile(last_else, is_tail=False)
         if ev is None:
             raise CompileError("if branch produced no value", last_else.loc)
-        store_value(ev, last_else.type)
+        store_value(ev, last_else.type, current if current is not None else merge_bb)
 
         self.builder.label(merge_bb)
         self.terminated = False
         self.moved_uids = set(saved_moved)
         self.cleanup_stack = [list(c) for c in saved_cleanup]
         self.moves_allowed = saved_allowed
-        res = self.new_reg()
         if common == I64:
-            self.emit_inst(f"{res} = load i64, i64* {slot}")
-            return Val(I64, res)
-        if common == F64:
-            self.emit_inst(f"{res} = load double, double* {slot}")
-            return Val(F64, res)
-        if common.startswith("REC:"):
+            ty = "i64"
+            rep = I64
+        elif common == F64:
+            ty = "double"
+            rep = F64
+        elif common.startswith("REC:"):
             ty = self.rep_type(common)
-            self.emit_inst(f"{res} = load {ty}, {ty}* {slot}")
-            return Val(common, res)
-        self.emit_inst(f"{res} = load %Value*, %Value** {slot}")
-        return Val(BOX, res, owned=True)
+            rep = common
+        else:
+            ty = "%Value*"
+            rep = BOX
+        res = self.new_reg()
+        phi_args = ", ".join(f"[ {name}, %{label} ]" for name, label in incoming)
+        self.emit_inst(f"{res} = phi {ty} {phi_args}")
+        return Val(rep, res, owned=(rep == BOX))
 
     # ------------------------------------------------------------------
     # applications
@@ -2706,6 +2850,8 @@ class Compiler:
                 self.check_pure_arguments(b.lam, args, node.loc)
                 if b.name == "v2-map" and self.can_inline_v2_map(b.lam, args):
                     return self.compile_inline_call(b.lam, args, node)
+                if self.can_inline_higher_order(b.lam, args):
+                    return self.compile_inline_call(b.lam, args, node)
                 return self.compile_named_call(b.lam, args, node, is_tail)
         if isinstance(head, Lam):
             self.check_pure_arguments(head, args, node.loc)
@@ -2724,6 +2870,68 @@ class Compiler:
             if b.is_function and b.lam is not None:
                 return b.lam
         return None
+
+    def higher_order_inline_safe(self, lam: Lam) -> bool:
+        """Whether a known higher-order helper can be safely specialized.
+
+        We only inline when each function-typed parameter is used directly as
+        a call head in the helper body.  Passing it onward (for example a
+        recursive ``map f`` call) needs a real closure and is left to the
+        ordinary ABI.
+        """
+        func_params = set()
+        for b in lam.param_bindings:
+            pt = prune(b.type) if b.type is not None else None
+            if isinstance(pt, TFun):
+                func_params.add(b.uid)
+        if not func_params:
+            return False
+        allowed_heads = set()
+        for n in walk(lam.body):
+            if isinstance(n, Lam):
+                # A nested lambda would capture the specialized argument.
+                return False
+            if isinstance(n, App):
+                head = n.func
+                while isinstance(head, App):
+                    head = head.func
+                if (isinstance(head, Var) and head.binding is not None
+                        and head.binding.uid in func_params):
+                    allowed_heads.add(id(head))
+        for n in walk(lam.body):
+            if (isinstance(n, Var) and n.binding is not None
+                    and n.binding.uid in func_params
+                    and id(n) not in allowed_heads):
+                return False
+        return bool(allowed_heads)
+
+    def can_inline_higher_order(self, lam: Lam, args: List[Node]) -> bool:
+        """Specialize a known pure higher-order helper at its call site.
+
+        This is the first stage of defunctionalization: when a known helper
+        takes function parameters and every such argument is a provably pure
+        lambda/known function, compile the body in place so the function does
+        not need a boxed closure/wrapper for that argument.  It is deliberately
+        limited to pure, non-borrowing helpers; effects and aliasing keep the
+        ordinary call ABI.
+        """
+        info = self.lam_infos.get(id(lam))
+        if info is None:
+            info = self.ensure_function(lam)
+        if info is None or len(args) != info.arity:
+            return False
+        if any(info.param_borrows):
+            return False
+        if not self.higher_order_inline_safe(lam):
+            return False
+        has_function = False
+        for arg, ptype in zip(args, info.param_types):
+            pt = prune(ptype)
+            if isinstance(pt, TFun):
+                has_function = True
+                if self.inline_lambda_arg(arg) is None:
+                    return False
+        return has_function
 
     def can_inline_v2_map(self, lam: Lam, args: List[Node]) -> bool:
         info = self.lam_infos.get(id(lam))

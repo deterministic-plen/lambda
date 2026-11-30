@@ -32,3 +32,15 @@ cases:
   stdout: '4
 
     '
+
+- name: generic_annotation
+  stdout: '5
+
+    '
+- name: generic_type_mismatch
+  compile_fail: expected Int, got String
+
+- name: generic_pair
+  stdout: '7
+
+    '

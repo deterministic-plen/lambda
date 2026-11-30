@@ -23,7 +23,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install test dependencies
-        run: python -m pip install --upgrade pip pyyaml
+        run: python -m pip install --upgrade pip pyyaml pytest
 
       - name: Verify clang and linker
         run: |
@@ -38,14 +38,18 @@ jobs:
       - name: Run Lambda tests
         run: python -u run_tests.py | tee test_output.txt
 
+      - name: Root Python unit tests
+        run: python -m pytest tests -q
+
+      - name: Lambda-only proof assistant (lib/proof.lambda)
+        run: python run_tests.py tests/proofs
+
       - name: Compile every shipped example (PR 3C)
         run: python tools/check_examples.py
 
       - name: GUI headless PPM smoke test
         run: python tests/gui/check_gui.py
 
-      - name: Type-system proof corpus
-        run: python tools/proofcheck.py
 
       - name: Upload test output
         if: always()

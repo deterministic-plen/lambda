@@ -3721,9 +3721,9 @@ declare void @lambda_release(%Value*)
 declare void @lambda_release_zero(%Value*)
 declare void @lambda_check_function(%Value*)
 declare void @lambda_bad_enum()
-declare i64 @lambda_get_int(%Value*)
-declare i64 @lambda_get_bool(%Value*)
-declare double @lambda_get_float(%Value*)
+declare i64 @lambda_get_int(%Value* nocapture) readonly
+declare i64 @lambda_get_bool(%Value* nocapture) readonly
+declare double @lambda_get_float(%Value* nocapture) readonly
 declare i64 @lambda_truthy(%Value*)
 
 declare i64 @lambda_div_i64(i64, i64)
@@ -3755,7 +3755,7 @@ declare i64 @lambda_arena_tag(%AdtArena*, i64)
 declare i64 @lambda_arena_attach_list(%AdtArena*, %Value*)
 declare %Value* @lambda_arena_get_list(%AdtArena*, i64)
 declare void @lambda_arena_free(%AdtArena*)
-declare i64 @lambda_adt_tag(%Value*)
+declare i64 @lambda_adt_tag(%Value* nocapture) readonly
 declare %Value* @lambda_adt_field(%Value*, i64)
 declare %Value* @lambda_op_tail(%Value*)
 declare %Value* @lambda_op_empty(%Value*)
@@ -3769,12 +3769,12 @@ declare %Value* @lambda_op_str_len(%Value*)
 declare %Value* @lambda_op_str_append(%Value*, %Value*)
 declare %Value* @lambda_op_read_file(%Value*)
 declare %Value* @lambda_op_str_to_arrayb(%Value*)
-declare i64 @lambda_str_byte_length(%Value*)
-declare i64 @lambda_str_byte_at(%Value*, i64)
-declare i64 @lambda_str_utf8_at(%Value*, i64)
-declare i64 @lambda_str_codepoint_at(%Value*, i64)
-declare i64 @lambda_str_codepoint_length(%Value*)
-declare i64 @lambda_str_valid_utf8(%Value*)
+declare i64 @lambda_str_byte_length(%Value* nocapture) readonly
+declare i64 @lambda_str_byte_at(%Value* nocapture, i64) readonly
+declare i64 @lambda_str_utf8_at(%Value* nocapture, i64) readonly
+declare i64 @lambda_str_codepoint_at(%Value* nocapture, i64) readonly
+declare i64 @lambda_str_codepoint_length(%Value* nocapture) readonly
+declare i64 @lambda_str_valid_utf8(%Value* nocapture) readonly
 declare %Value* @lambda_str_to_utf16le(%Value*)
 declare %Value* @lambda_utf16le_to_str(%Value*)
 declare %Value* @lambda_str_to_utf16le_bytes(%Value*)
@@ -3803,31 +3803,31 @@ declare %Value* @lambda_arrayf_new(i64, double)
 declare noalias %Value* @lambda_arrayf_new_uninit(i64)
 declare %Value* @lambda_arrayi_new_uninit(i64)
 declare void @lambda_array_bounds_fail()
-declare double @lambda_arrayf_get_unchecked(%Value*, i64)
-declare double @lambda_arrayf_get(%Value*, i64)
+declare double @lambda_arrayf_get_unchecked(%Value* nocapture, i64) readonly
+declare double @lambda_arrayf_get(%Value* nocapture, i64) readonly
 declare void @lambda_arrayf_set(%Value*, i64, double)
-declare i64 @lambda_arrayf_length(%Value*)
+declare i64 @lambda_arrayf_length(%Value* nocapture) readonly
 declare %Value* @lambda_arrayf_clone(%Value*)
 declare %Value* @lambda_arrayf_of(%Value*)
 declare %Value* @lambda_arrayi_of(%Value*)
 declare %Value* @lambda_arrayb_of(%Value*)
 declare %Value* @lambda_arrayi_new(i64, i64)
-declare i64 @lambda_arrayi_get(%Value*, i64)
+declare i64 @lambda_arrayi_get(%Value* nocapture, i64) readonly
 declare void @lambda_arrayi_set(%Value*, i64, i64)
-declare i64 @lambda_arrayi_length(%Value*)
+declare i64 @lambda_arrayi_length(%Value* nocapture) readonly
 declare %Value* @lambda_arrayi_clone(%Value*)
 declare %Value* @lambda_arrayb_new(i64, i64)
-declare i64 @lambda_arrayb_get(%Value*, i64)
+declare i64 @lambda_arrayb_get(%Value* nocapture, i64) readonly
 declare void @lambda_arrayb_set(%Value*, i64, i64)
-declare i64 @lambda_arrayi_sum(%Value*)
-declare double @lambda_arrayf_sum(%Value*)
-declare i64 @lambda_arrayb_length(%Value*)
+declare i64 @lambda_arrayi_sum(%Value* nocapture) readonly
+declare double @lambda_arrayf_sum(%Value* nocapture) readonly
+declare i64 @lambda_arrayb_length(%Value* nocapture) readonly
 declare %Value* @lambda_arrayb_clone(%Value*)
 declare %Value* @lambda_arrayg_of(%Value*)
 declare %Value* @lambda_arrayg_new(i64, %Value*)
 declare %Value* @lambda_arrayg_get(%Value*, i64)
 declare %Value* @lambda_arrayg_set(%Value*, i64, %Value*)
-declare i64 @lambda_arrayg_length(%Value*)
+declare i64 @lambda_arrayg_length(%Value* nocapture) readonly
 declare %Value* @lambda_arrayg_clone(%Value*)
 declare %Value* @lambda_arrayi_pmap(%Value*, i64)
 declare %Value* @lambda_arrayf_pmap(%Value*, i64)

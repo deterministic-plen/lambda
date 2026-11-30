@@ -1,31 +1,73 @@
-# Type-system proof corpus (`tools/proofcheck.py`)
+# Lambda-only proof assistant
 
-The project does not ship a general theorem prover.  `tools/proofcheck.py` is a
-small **soundness gate**: a corpus of complete Lambda programs that either must
-type-check and produce a specific value (with `live=0`) or must be rejected with
-a specific diagnostic.  It is intentionally cheap enough for CI and targets the
-rules most likely to become unsound:
+There is **no Python proof checker** in this repository.  The proof assistant
+and its corpus are ordinary Lambda code:
 
-| property | corpus case |
-| --- | --- |
-| exhaustive tagged-union matching | `tagged_union_exhaustive` |
-| explicit default/catch-all on a tagged union | `tagged_union_default_arm` |
-| missing/duplicate arms are errors | `tagged_union_missing_arm`, `tagged_union_duplicate_arm` |
-| literal matching, including `s[0]` character subjects | `literal_match_string_index` |
-| a literal match needs a default | `literal_match_needs_default` |
-| SCC generalization across definitions | `scc_generalization` |
-| string/list borrow reads | `borrow_string_read`, `borrow_list_read` |
-| borrows cannot be returned/consumed | `borrow_return_rejected`, `borrow_consume_rejected` |
-| `clone` is the only retention path | `clone_is_the_retention_path` |
-| sum payloads in `Array<T>` | `array_of_sum_payload` |
-| nominal data product (`Token`) | `token_nominal_product` |
+- [`lib/proof.lambda`](../lib/proof.lambda) — the assistant.
+- [`proofs/proofs.lambda`](../proofs/proofs.lambda) — the checked corpus and
+  final Boolean result.
 
-Run it from the repository root:
+The Lambda driver is only the host/compiler, exactly as it is for any other
+Lambda program:
 
 ```sh
-python tools/proofcheck.py -v
+python lambda.py proofs/proofs.lambda -o proofs/proofs --no-halt-warnings
+./proofs/proofs          # true
 ```
 
-CI runs it after the regression suite.  The corpus is deliberately explicit
-rather than generated: adding a typing rule should add a positive case, its
-negative counterpart, and (where relevant) an output-equality check.
+## Propositional logic
+
+Propositions are a tagged union:
+
+```lambda
+data Prop =
+  PTrue
+| PFalse
+| PVar (name: Int)
+| PAnd (lhs: Prop, rhs: Prop)
+| POr (lhs: Prop, rhs: Prop)
+| PImp (lhs: Prop, rhs: Prop)
+| PNot (value: Prop)
+```
+
+`prop-tautology` decides propositions by exhaustive truth tables over four
+variables (16 assignments).  The corpus checks:
+
+- `A → A`
+- `A → (B → A)`
+- `(A ∧ B) → A`
+- `A → (A ∨ B)`
+- `¬(A ∧ ¬A)`
+- `(A → B) → (¬B → ¬A)`
+- `A ∨ ¬A`
+- `⊥ → ⊤` (represented by `PImp PFalse PTrue`)
+
+This is a decision procedure, not a proof-term checker; it demonstrates that
+the ordinary Lambda tagged-union and pattern-match machinery can host a
+propositional logic checker.
+
+## Peano arithmetic
+
+`Nat` is a recursive tagged union (`Z | S pred`).  `nat-add`, `nat-mul` and
+`nat-eq` are structural recursion over that union.  The corpus validates the
+Peano laws over a finite range (0 through 10, and triples through 6):
+
+- `n + 0 = n`, `0 + n = n`
+- `n * 1 = n`, `n * 0 = 0`
+- `a + b = b + a`
+- `(a + b) + c = a + (b + c)`
+- `a * (b + c) = (a * b) + (a * c)`
+- concrete arithmetic: `2 + 2 = 4`, `3 * 4 = 12`
+
+This is **finite-sample validation**, not a formal induction proof of the
+universal Peano statements; a full induction proof checker is future work.
+It is enough to exercise recursive tagged unions, arithmetic recursion and the
+type checker’s handling of recursive data.
+
+## Other checks
+
+The same corpus also checks borrow reads, `clone` independence, tagged-union
+payload/`None` handling, nominal `Token` fields and world snapshots.  Negative
+soundness cases (borrow return, non-exhaustive and duplicate match arms) are
+Lambda sources in [`tests/proofs/`](../tests/proofs/) and compile-fail through
+`run_tests.py`; there is no `assert`-contract layer.

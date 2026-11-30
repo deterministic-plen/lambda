@@ -192,7 +192,11 @@ def discover(paths: Optional[Iterable[str]] = None) -> List[Case]:
                 if not isinstance(entry, dict) or "name" not in entry:
                     raise SystemExit(f"{manifest}: every case needs a 'name'")
                 name = str(entry["name"])
-                source = os.path.join(dirpath, name + ".lambda")
+                explicit_source = entry.get("source")
+                if explicit_source:
+                    source = os.path.abspath(os.path.join(ROOT, str(explicit_source)))
+                else:
+                    source = os.path.join(dirpath, name + ".lambda")
                 if not os.path.exists(source):
                     raise SystemExit(f"{manifest}: missing source for '{name}'")
                 binary = bool(entry.get("binary", False))

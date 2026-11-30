@@ -1,0 +1,2 @@
+﻿id → (λ&a: ArrayI. a)
+(id (arrayi 1 0))

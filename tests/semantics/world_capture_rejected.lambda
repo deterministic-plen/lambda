@@ -1,0 +1,2 @@
+﻿f → (λw: World. (λu. w))
+(f (world-new 1) 0)

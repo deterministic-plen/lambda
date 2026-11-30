@@ -1,0 +1,213 @@
+; proof.lambda -- a small, Lambda-only proof assistant.
+;
+; It contains: a propositional tagged-union logic with exhaustive truth-table
+; checking (T/F/and/or/imp/not), a recursive Peano Nat union with addition,
+; multiplication and equality checked over a finite corpus, a tiny integer
+; equational checker, and semantic checks for borrows/clone/unions/Token/world.
+; It is a sanity checker, not a general theorem prover: every claim is verified
+; at runtime, so an unsound evaluator/typing assumption shows up as a failed
+; claim.  The accompanying proofs/proofs.lambda supplies the corpus.
+
+; Propositional logic --------------------------------------------------------
+data Prop =
+  PTrue
+| PFalse
+| PVar (name: Int)
+| PAnd (lhs: Prop, rhs: Prop)
+| POr (lhs: Prop, rhs: Prop)
+| PImp (lhs: Prop, rhs: Prop)
+| PNot (value: Prop)
+
+prop-eval → (λp: Prop bits: Int.
+  match p
+    PTrue → true
+  | PFalse → false
+  | PVar i → (== (bit-and (shr bits i) 1) 1)
+  | PAnd a b → (and (prop-eval a bits) (prop-eval b bits))
+  | POr a b → (or (prop-eval a bits) (prop-eval b bits))
+  | PImp a b → (or (not (prop-eval a bits)) (prop-eval b bits))
+  | PNot a → (not (prop-eval a bits)))
+
+; There are four propositional variables in the corpus; 16 bits cover every
+; assignment.  This is a decision procedure for propositional tautologies.
+prop-tautology → (λp: Prop limit: Int.
+  (taut-loop p limit 0))
+
+taut-loop → (λp: Prop limit: Int bits: Int.
+  if (>= bits limit) then true
+  else (and (prop-eval p bits) (taut-loop p limit (+ bits 1))))
+
+; Expression language -------------------------------------------------------
+data Term =
+  TVar (name: Int)
+| TInt (value: Int)
+| TAdd (lhs: Term, rhs: Term)
+| TMul (lhs: Term, rhs: Term)
+| TIf (cond: Term, then_: Term, else_: Term)
+
+; A named equation plus the finite inputs to check it on.
+data Claim = Claim (name: String, lhs: Term, rhs: Term, inputs: [[Int]])
+
+; Peano arithmetic ----------------------------------------------------------
+data Nat = Z | S (pred: Nat)
+
+nth-or → (λxs: [Int] i: Int default: Int.
+  if (empty? xs) then default
+  else if (== i 0) then (head xs)
+  else (nth-or (tail xs) (- i 1) default))
+
+term-eval → (λt: Term env: [Int].
+  match t
+    TVar i → (nth-or env i 0)
+  | TInt v → v
+  | TAdd a b → (+ (term-eval a env) (term-eval b env))
+  | TMul a b → (* (term-eval a env) (term-eval b env))
+  | TIf c t1 t2 → if (== (term-eval c env) 0) then (term-eval t2 env)
+                  else (term-eval t1 env))
+
+same-on → (λlhs: Term rhs: Term env: [Int].
+  (== (term-eval lhs env) (term-eval rhs env)))
+
+all-samples → (λlhs: Term rhs: Term envs: [[Int]].
+  if (empty? envs) then true
+  else (and (same-on lhs rhs (head envs))
+            (all-samples lhs rhs (tail envs))))
+
+check-claim → (λc: Claim.
+  match c with Claim name lhs rhs envs:
+    (all-samples lhs rhs envs))
+
+prove → (λclaims: [Claim].
+  if (empty? claims) then true
+  else (and (check-claim (head claims)) (prove (tail claims))))
+
+; Semantic checks that do not fit the integer term language ---------------
+enum Kind (Num, Op)
+type Token = (kind: Kind, value: [Int])
+type Opt (Some (x: Int) | None)
+
+check-borrow → (λs: String.
+  len-borrow → (λtext: String. (str-len text))
+  (== (len-borrow s) (str-len s)))
+
+check-clone → (λu: Int.
+  a → (arrayi-of [1, 2, 3])
+  b → (arrayi-clone a)
+  c → (arrayi-set a 0 9)
+  (and (== (arrayi-get b 0) 1) (== (arrayi-get c 0) 9)))
+
+check-token → (λu: Int.
+  t → (Token Num [2, 3])
+  (and (== (Token-kind t) Num) (== (sum (Token-value t)) 5)))
+
+check-union →
+  (and
+    (== (match (Some 7) with Some x → x | None → 0) 7)
+    (== (match None with Some x → x | None → 0) 0))
+
+check-world → (λu: Int.
+  w → (world-new 1)
+  snapshot → (world-clone w)
+  next → (world-set w 0 5)
+  (and (== (world-get snapshot 0) 0) (== (world-get next 0) 5)))
+
+; Peano arithmetic ----------------------------------------------------------
+nat-add → (λa: Nat b: Nat.
+  match a
+    Z → b
+  | S x → (S (nat-add x b)))
+
+nat-mul → (λa: Nat b: Nat.
+  match a
+    Z → Z
+  | S x → (nat-add b (nat-mul x b)))
+
+nat-eq → (λa: Nat b: Nat.
+  match a
+    Z → (match b Z → true | S y → false)
+  | S x → (match b Z → false | S y → (nat-eq x y)))
+
+nat-from-int → (λn: Int.
+  if (<= n 0) then Z else (S (nat-from-int (- n 1))))
+
+peano-limit → 10
+
+all-nat → (λi: Int.
+  if (> i peano-limit) then true
+  else (and (peano-at i) (all-nat (+ i 1))))
+
+peano-at → (λi: Int.
+  n → (nat-from-int i)
+  one → (S Z)
+  (and
+    (nat-eq (nat-add n Z) n)
+    (and
+      (nat-eq (nat-add Z n) n)
+      (and
+        (nat-eq (nat-mul n one) n)
+        (nat-eq (nat-mul n Z) Z)))))
+
+all-pairs → (λi: Int.
+  if (> i peano-limit) then true
+  else (and (pair-at i 0) (all-pairs (+ i 1))))
+
+pair-at → (λi: Int j: Int.
+  if (> j peano-limit) then true
+  else
+    a → (nat-from-int i)
+    b → (nat-from-int j)
+    (and
+      (nat-eq (nat-add a b) (nat-add b a))
+      (pair-at i (+ j 1))))
+
+all-triples → (λi: Int.
+  if (> i 6) then true
+  else (and (triple-at i 0) (all-triples (+ i 1))))
+
+triple-at → (λi: Int j: Int.
+  if (> j 6) then true
+  else (and (triple-at-i i j 0) (triple-at i (+ j 1))))
+
+triple-at-i → (λi: Int j: Int k: Int.
+  if (> k 6) then true
+  else
+    a → (nat-from-int i)
+    b → (nat-from-int j)
+    c → (nat-from-int k)
+    (and
+      (nat-eq (nat-add (nat-add a b) c) (nat-add a (nat-add b c)))
+      (nat-eq (nat-mul a (nat-add b c))
+              (nat-add (nat-mul a b) (nat-mul a c)))))
+
+check-peano →
+  (and
+    (all-nat 0)
+    (and
+      (all-pairs 0)
+      (and
+        (all-triples 0)
+        (and
+          (nat-eq (nat-add (S (S Z)) (S (S Z)))
+                  (S (S (S (S Z)))))
+          (nat-eq (nat-mul (S (S (S Z))) (S (S (S (S Z)))))
+                  (nat-from-int 12))))))
+
+prop-corpus → [
+  (PImp (PVar 0) (PVar 0)),
+  (PImp (PVar 0) (PImp (PVar 1) (PVar 0))),
+  (PImp (PAnd (PVar 0) (PVar 1)) (PVar 0)),
+  (PImp (PVar 0) (POr (PVar 0) (PVar 1))),
+  (PNot (PAnd (PVar 0) (PNot (PVar 0)))),
+  (PImp (PImp (PVar 0) (PVar 1))
+        (PImp (PNot (PVar 1)) (PNot (PVar 0)))),
+  (POr (PVar 0) (PNot (PVar 0))),
+  (PImp PFalse PTrue),
+  PTrue
+]
+
+check-prop-list → (λps: [Prop].
+  if (empty? ps) then true
+  else (and (prop-tautology (head ps) 16)
+            (check-prop-list (tail ps))))
+
+check-props → (check-prop-list prop-corpus)

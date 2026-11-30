@@ -1,0 +1,5 @@
+﻿data Box<X> = Box (value: X)
+
+get-int → (λb: Box<Int>. match b with Box v → v)
+boxed → (Box 5)
+(get-int boxed)

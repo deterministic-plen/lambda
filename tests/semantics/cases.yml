@@ -97,3 +97,16 @@ cases:
   stdout: '7
 
     '
+
+- name: world_return_branch
+  compile_fail: returning a world parameter without world-clone
+
+- name: equality_adt_rejected
+  compile_fail: == is not structural for Opt
+- name: equality_member
+  stdout: 'true
+
+    '
+
+- name: world_capture_rejected
+  compile_fail: a world parameter cannot be captured by a nested lambda

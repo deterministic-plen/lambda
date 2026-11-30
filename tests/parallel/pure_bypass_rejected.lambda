@@ -1,0 +1,4 @@
+﻿use-pure → (λf: pure x: Int. (f x))
+bad → (λx. (println x))
+outer → (λg: pure x: Int. (g bad x))
+(pmap (λp y. (outer use-pure y)) [1, 2, 3])

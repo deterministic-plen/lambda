@@ -1,0 +1,5 @@
+﻿data Box<X> = Box (value: X)
+
+get-int → (λb: Box<Int>. match b with Box v → v)
+bad → (get-int (Box "s"))
+(+ bad 1)

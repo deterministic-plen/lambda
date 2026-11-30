@@ -1,0 +1,3 @@
+﻿type Opt (Some (x: Int) | None)
+f → (λo: Opt. match o Some x → x)
+(f (Some 1))
