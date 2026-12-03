@@ -40,3 +40,8 @@ cases:
   stdout: '[65, 128512, 240]
 
     '
+
+- name: cursor
+  stdout: '[3, 3, 7, 1]
+
+    '

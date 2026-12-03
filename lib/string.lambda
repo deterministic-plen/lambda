@@ -25,3 +25,35 @@ code-is? → (λ s: String i: Int want: Int. (== (str-codepoint-at s i) want))
 ; `(str-byte-at s i)` is the raw byte at byte offset i.  Neither consumes s.
 str-at → (λ s: String i: Int. (str-codepoint-at s i))
 str-bytes-at → (λ s: String i: Int. (str-byte-at s i))
+; Safe, O(1)-per-step cursor APIs.
+;
+; `StringCursor` stores a byte offset and decodes one UTF-8 scalar per step.
+; `ByteCursor` is the raw-byte equivalent for lexers that must preserve invalid
+; UTF-8.  Both make EOF a constructor instead of the out-of-range -1 sentinel.
+data StringCursor = StringCursor (source: String, byte_offset: Int)
+data StringStep = StringEnd | StringChar (code: Int, rest: StringCursor)
+data ByteCursor = ByteCursor (source: String, byte_offset: Int)
+data ByteStep = ByteEnd | Byte (value: Int, rest: ByteCursor)
+
+utf8-length → (λc: Int.
+  if (< c 0) then 1
+  else if (< c 128) then 1
+  else if (< c 2048) then 2
+  else if (< c 65536) then 3
+  else 4)
+
+cursor-start → (λs: String. (StringCursor s 0))
+
+cursor-next → (λc: StringCursor.
+  match c with StringCursor s i:
+    if (>= i (str-byte-length s)) then StringEnd
+    else code → (str-utf8-at s i)
+         (StringChar code
+           (StringCursor s (+ i (utf8-length code)))))
+
+byte-cursor-start → (λs: String. (ByteCursor s 0))
+
+byte-cursor-next → (λc: ByteCursor.
+  match c with ByteCursor s i:
+    if (>= i (str-byte-length s)) then ByteEnd
+    else (Byte (str-byte-at s i) (ByteCursor s (+ i 1))))

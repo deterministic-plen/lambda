@@ -1,0 +1,5 @@
+﻿; `%` is C-style truncating remainder; this checks the sign convention and a
+; small floor-mod helper.
+mod-floor → (λa b. (% (+ (% a b) b) b))
+[(% -18 100), (% 18 100), (% -18 -100), (% 18 -100),
+ (mod-floor -18 100), (mod-floor 18 -100)]

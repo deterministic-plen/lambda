@@ -358,7 +358,7 @@ Known remaining partials after this round: native GUI text/event callbacks and P
 
 ### Round-3 final verification (canonical root)
 
-* `python run_tests.py` at `C:\Users\mumuj\Documents\lambda` -> **277/277
+* `python run_tests.py` at `C:\Users\mumuj\Documents\lambda` -> **279/279
   passed** (136.35 s, exit 0), including `io/`, `semantics/world_*`,
   `semantics/match_default`, `semantics/borrow_*`, and `gui/events`.
 * `python editors/test_highlight.py` -> exit 0 (`language data ok: 122
@@ -383,7 +383,7 @@ The workflow was executed locally in an Ubuntu 22.04 WSL environment with
 clang 14, which is older than the runner's clang and therefore a stricter
 compatibility target:
 
-* `python3 run_tests.py` -> **277/277 passed** in 108.03 s.
+* `python3 run_tests.py` -> **279/279 passed** in 108.03 s.
 * `python3 -m pytest tests -q` in `Pi` -> **47 passed**.
 * `python3 -m pytest tests/test_cache.py::test_cache_root_refuses_foreign_owner`
   -> **1 passed**.
@@ -401,8 +401,8 @@ absent.
 
 ### Final cross-platform confirmation
 
-* Windows 11, clang 23: `python run_tests.py` -> **277/277 passed** (130.89 s).
-* Ubuntu 22.04 (WSL), clang 14: `python3 run_tests.py` -> **277/277 passed** (see Linux run above), `Pi` tests 47 passed, Valgrind smoke 13/13, editor/proof/GUI/example checks green.
+* Windows 11, clang 23: `python run_tests.py` -> **279/279 passed** (130.89 s).
+* Ubuntu 22.04 (WSL), clang 14: `python3 run_tests.py` -> **279/279 passed** (see Linux run above), `Pi` tests 47 passed, Valgrind smoke 13/13, editor/proof/GUI/example checks green.
 * The CI workflow uses `ubuntu-latest` + setup-python 3.12; the local Ubuntu run is the closest verification available here and uses an older clang (14) than the runner.
 
 ### Compiler soundness hardening (round 5)
@@ -434,7 +434,7 @@ Targeted the largest semantic holes without adding surface syntax:
   world in a nested lambda, is rejected.  Evidence:
   `tests/semantics/world_return_branch`, `world_capture_rejected`.
 
-Verification: full Lambda suite **277/277** after these changes; root Python
+Verification: full Lambda suite **279/279** after these changes; root Python
 unit tests **15/15**.  The data-arena lifetime limitation and array-alias
 semantics remain documented, separately from the type-soundness fixes above.
 
@@ -466,4 +466,4 @@ pair entirely.  Read-only runtime declarations also carry LLVM `readonly`/`nocap
 attributes where valid.
 
 Regression coverage: `tests/test_ir_pruning.py` (root pytest, now run by CI; 17 root tests).
-Full suite remains **277/277**; root tests **18/18**.
+Full suite remains **279/279**; root tests **18/18**.

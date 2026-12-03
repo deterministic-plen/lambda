@@ -1,0 +1,16 @@
+﻿include "string.lambda"
+
+count-chars → (λc: StringCursor n: Int.
+  match (cursor-next c)
+    StringEnd → n
+  | StringChar code rest → (count-chars rest (+ n 1)))
+
+count-bytes → (λc: ByteCursor n: Int.
+  match (byte-cursor-next c)
+    ByteEnd → n
+  | Byte value rest → (count-bytes rest (+ n 1)))
+
+[(count-chars (cursor-start "abc") 0),
+ (count-chars (cursor-start "A😀é") 0),
+ (count-bytes (byte-cursor-start "A😀é") 0),
+ (match (cursor-next (cursor-start "")) StringEnd → 1 | StringChar c r → 0)]

@@ -331,6 +331,11 @@ Integer literals outside the `Int` range are compile errors.  Arithmetic
 overflow wraps rather than trapping; division by zero is a checked runtime
 error, and `float->int` truncates and saturates (NaN becomes `0`).
 
+`%` is the C-style **truncating remainder**: its sign follows the dividend.
+For example `(% -18 100)` is `-18`, not `82`.  For a mathematical floor modulo
+use a helper such as `(λa b. (% (+ (% a b) b) b))`, which gives `82` for
+`-18, 100` and `-82` for `18, -100`.
+
 ### Lists
 
 Lists are persistent, homogeneous linked lists:

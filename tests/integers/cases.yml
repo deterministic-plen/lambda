@@ -32,3 +32,8 @@ cases:
   stdout: '15
 
     '
+
+- name: mod_negative
+  stdout: '[-18, 18, -18, 18, 82, -82]
+
+    '

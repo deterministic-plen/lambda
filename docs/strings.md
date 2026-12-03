@@ -108,3 +108,36 @@ Lists are homogeneous.  A list that mixes an `Int` and the `Bool` result of
 `str-valid-utf8` does not type-check (it used to silently select the boxed
 fallback); keep the boolean out of integer lists, or use a sum/product type when
 values of different types really belong together.
+
+## Safe cursor scanning (no sentinel checks)
+
+Raw indexing returns `-1` for end of string, which is easy to forget in a
+scanner loop and can turn into an infinite fallback branch.  For new scanning
+code prefer the cursor API in `lib/string.lambda`:
+
+```lambda
+include "string.lambda"
+
+count-chars → (λc: StringCursor n: Int.
+  match (cursor-next c)
+    StringEnd → n
+  | StringChar code rest → (count-chars rest (+ n 1)))
+
+(count-chars (cursor-start "abc") 0)   ; 3
+```
+
+`StringCursor`/`StringStep` make EOF a constructor, not an `Int` sentinel, so
+the match must handle it and out-of-range indexing cannot be silently looped
+over.  `cursor-next` advances by one Unicode scalar, matching `s[i]` character
+semantics.  Each step decodes at the current byte offset, so it is O(1) per
+step/O(n) per string, unlike repeated `s[i]`/`str-codepoint-length` calls.
+
+For raw-byte lexers that must preserve invalid UTF-8, use the same shape with
+`ByteCursor`/`ByteStep` and `byte-cursor-start`/`byte-cursor-next`; those use
+`str-byte-length`/`str-byte-at` and are also O(1) per step.
+
+Repeated `s[i]` or `str-codepoint-length` calls are O(position) and
+O(string-length) respectively.  A scanner that checks
+`str-codepoint-length` on every character is accidentally quadratic; a
+4.2k-line ASCII file went from about 568 ms to 11 ms when switching to the
+byte APIs in a local benchmark.
