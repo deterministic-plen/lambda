@@ -93,11 +93,6 @@ runtime prints the final value when the program ends, so a program ending in
 end with the bare value to print once.  Comments start with `;` (`--` is not a
 Lambda comment).
 
-The driver prints `Success!` followed by a `Run ./<path>` hint naming the output
-path relative to the current directory (on Windows the executable gets a `.exe`
-suffix).  With `--dynamic` the message is
-`Success! (boxed --dynamic backend) Run ...`.
-
 A definition takes exactly one atom, so parenthesize compound values:
 
 ```lambda
