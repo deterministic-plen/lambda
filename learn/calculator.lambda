@@ -1,14 +1,30 @@
-data Result 
-compute → (λ op a b.
+data Result =
+Error
+| Value(res:Float)
+compute → (λ op a:Float b:Float.
 match op 
-'+' → (+ a b) |
-'-' → (- a b) |
-'*' → (* a b) |
-'/' → (/ a b) 
-_ \to ()
+"+" → Value (+ a b) |
+"-" → Value (- a b) |
+"*" → Value (* a b) |
+"/" → Value (/ a b) |
+_ → (Error)
 )
-main \to (
-    a \to (println "A calculator program!")
-    operator \to (read-line "Enter operator:")
+;Demonstration of return types. 
 
+msg → (println "A calculator program!")
+main → (λ x.
+    operator → (read-line "Enter operator:")
+    if (not (== operator "q")) then
+        a → (read-float "Enter first number:")
+        b → (read-float "Enter second number:")
+        c → (
+        match (compute operator a b)
+        Value res → (println (float->str res)) |
+        Error → (println "Error.") |
+        _ → (println "uhh")
+        )
+        ;We use match to unwrap the value and handle each case separately.
+        main x
+     else x
 )
+(main 0)
