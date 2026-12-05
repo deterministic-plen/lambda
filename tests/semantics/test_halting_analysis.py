@@ -561,3 +561,138 @@ def test_structural_guard_deletion_mutant_warns(tmp_path: Path) -> None:
         "rsum → (λt: Tree. match t Leaf → 0 | Node v l r → (rsum t))\n"
         "(rsum (Node 1 Leaf Leaf))\n")
     assert _warned(messages, "rsum")
+
+
+# ---------------------------------------------------------------------------
+# Batch 1: P2-DEFER-1 (non-unit stable bounds), P2-DEFER-2 (multi-step
+# summaries), and P2-DEFER-3 (relational preconditions)
+# ---------------------------------------------------------------------------
+def test_non_unit_descending_stable_bound_with_safe_floor_is_proved(
+        tmp_path: Path) -> None:
+    # Step -2 toward a non-constant bound known >= 0 cannot underflow INT_MIN.
+    messages = analyze(
+        tmp_path,
+        "down2 → (λpt lo. if (and (> pt lo) (>= lo 0)) "
+        "then (down2 (- pt 2) lo) else 0)\n"
+        "(down2 10 0)\n")
+    assert messages == []
+
+
+def test_non_unit_descending_unbounded_floor_warns(tmp_path: Path) -> None:
+    # Without a lower bound on `lo`, lo = INT_MIN and pt = INT_MIN + 1 would
+    # underflow on `pt - 2` and loop forever; must not be proved.
+    messages = analyze(
+        tmp_path,
+        "down2 → (λpt lo. if (> pt lo) then (down2 (- pt 2) lo) else 0)\n"
+        "if (== 0 1) then (down2 10 0) else 0\n")
+    assert _warned(messages, "down2")
+
+
+def test_inclusive_descending_stable_bound_with_safe_floor_is_proved(
+        tmp_path: Path) -> None:
+    messages = analyze(
+        tmp_path,
+        "down_eq → (λpt lo. if (and (>= pt lo) (>= lo 0)) "
+        "then (down_eq (- pt 1) lo) else 0)\n"
+        "(down_eq 10 0)\n")
+    assert messages == []
+
+
+def test_non_unit_ascending_stable_bound_checks_wrap_safety(
+        tmp_path: Path) -> None:
+    # Safe: i <= len(s) - 2 with step +2 cannot overflow INT_MAX.
+    safe = analyze(
+        tmp_path,
+        "up2 → (λs: String i: Int. "
+        "if (<= i (- (str-byte-length s) 2)) then (up2 s (+ i 2)) else 0)\n"
+        "(up2 \"abcd\" 0)\n")
+    assert safe == []
+    # Unsafe: i < lim with step +2 and unbounded lim can wrap if lim = INT_MAX.
+    unsafe = analyze(
+        tmp_path,
+        "up2 → (λi lim. if (< i lim) then (up2 (+ i 2) lim) else 0)\n"
+        "if (== 0 1) then (up2 0 10) else 0\n")
+    assert _warned(unsafe, "up2")
+
+
+def test_multi_step_summary_wrap_safety() -> None:
+    # ret = p + 2 requires p <= len - 2; p <= len - 1 is not wrap-safe for +2.
+    safe_fact = semantics._GuardFact(1, "<=", ("len", 2, "str-byte-length"), -2)
+    unsafe_fact = semantics._GuardFact(1, "<=", ("len", 2, "str-byte-length"), -1)
+    assert semantics._guard_wrap_safe(
+        semantics._SummaryRule("newptr", 1, "ge", 2, (safe_fact,)))
+    assert not semantics._guard_wrap_safe(
+        semantics._SummaryRule("newptr", 1, "ge", 2, (unsafe_fact,)))
+
+
+def test_multi_step_summary_proves_caller(tmp_path: Path) -> None:
+    reader2 = (
+        "type Ret(newptr:Int, cval:Int)\n"
+        "skip2 → (λs: String ptr: Int.\n"
+        "  if (> ptr (- (str-byte-length s) 2)) then (Ret ptr 0)\n"
+        "  else if (== (str-byte-at s ptr) 10) then (Ret (+ ptr 2) 0)\n"
+        "       else (skip2 s (+ ptr 2)))\n"
+        "scan → (λs: String ptr: Int.\n"
+        "  if (> ptr (- (str-byte-length s) 2)) then 0\n"
+        "  else r → (skip2 s ptr)\n"
+        "       (scan s r_newptr))\n"
+        "(scan \"abcd\" 0)\n"
+    )
+    program, path = _load_program(tmp_path, reader2)
+    summaries = semantics.compute_halting_summaries(program)
+    rows = summaries.get("skip2", [])
+    assert any(r["field"] == "newptr" and r["offset"] == 2 for r in rows)
+    messages, output = _read_explain(program, path)
+    assert messages == []
+    assert "summary of skip2" in output
+
+
+def test_relational_precondition_proved_and_checked_at_call_sites(
+        tmp_path: Path) -> None:
+    program, path = _load_program(
+        tmp_path,
+        "walk → (λi lim. if (== i lim) then 0 else (walk (+ i 1) lim))\n"
+        "(walk 0 5)\n")
+    messages, output = _read_explain(program, path)
+    assert messages == []
+    assert "proved under precondition 'i <= lim'" in output
+
+
+def test_relational_precondition_guarded_caller_is_proved(
+        tmp_path: Path) -> None:
+    messages = analyze(
+        tmp_path,
+        "walk → (λi lim. if (== i lim) then 0 else (walk (+ i 1) lim))\n"
+        "run → (λa b. if (<= a b) then (walk a b) else 0)\n"
+        "(run 1 4)\n")
+    assert messages == []
+
+
+def test_relational_precondition_violation_reports_witness(
+        tmp_path: Path) -> None:
+    messages = analyze(
+        tmp_path,
+        "walk → (λi lim. if (== i lim) then 0 else (walk (+ i 1) lim))\n"
+        "if (== 0 1) then (walk 5 3) else 0\n")
+    assert _warned(messages, "walk")
+    joined = "\n".join(messages)
+    assert "precondition 'i <= lim'" in joined
+    assert "passes i = 5, lim = 3" in joined
+
+
+def test_relational_descending_precondition_proved_and_violated(
+        tmp_path: Path) -> None:
+    ok_prog, ok_path = _load_program(
+        tmp_path,
+        "down_to → (λn lo. if (== n lo) then 0 else (down_to (- n 1) lo))\n"
+        "(down_to 10 3)\n")
+    messages, output = _read_explain(ok_prog, ok_path)
+    assert messages == []
+    assert "proved under precondition 'n >= lo'" in output
+
+    bad_msgs = analyze(
+        tmp_path,
+        "down_to → (λn lo. if (== n lo) then 0 else (down_to (- n 1) lo))\n"
+        "if (== 0 1) then (down_to 2 5) else 0\n")
+    assert _warned(bad_msgs, "down_to")
+    assert "precondition 'n >= lo'" in "\n".join(bad_msgs)

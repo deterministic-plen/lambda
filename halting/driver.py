@@ -16,7 +16,7 @@ from errors import TypeError_
 from halting.core import _const_value, _iter_defs, _reachable_defs
 from halting.facts import _collect_calls_with_paths
 from halting.rank import _collect_foreign_calls, _mutual_structural_proved, _path_rank_bounds, _path_satisfiable, _proved_for, _scc_of_func, _scc_size_change_proved, _self_recursive, _tarjan_function_sccs
-from halting.summaries import _SummaryEngine, _affine_of, _precondition_proof, _summary_based_proof
+from halting.summaries import (_SummaryEngine, _affine_of, _comparison_node, _param_var_node, _precondition_proof, _shift_node, _summary_based_proof)
 from halting.witness import _recurrent_state_witness
 
 
@@ -62,22 +62,26 @@ def _arg_const_bounds(arg: Node, path: list, param_uids: Set[int]):
             None if high is None else high + offset)
 
 def _precondition_call_sites(program: Node, funcs: Dict[int, Lam], uid: int,
-                             pidx: int, direction: str, threshold: int):
-    """Check every entry call of *uid* against a precondition.
+                             pidx: int, direction: str, target,
+                             lam_target: Optional[Lam] = None):
+    """Check every entry call of *uid* against a unary or relational precondition.
 
-    Returns ``(checked_count, violations)`` where a violation is
-    ``(call, lower_bound_or_None, upper_bound_or_None)``.  Calls inside *uid*
-    itself are excluded: those are covered by the rank argument.  A call whose
-    argument cannot be bounded is a violation (the proof cannot be applied).
+    ``target`` is either ``("const", threshold)`` or
+    ``("param", other_param, offset)`` (a plain int is also accepted for
+    compatibility).  Returns ``(checked_count, violations)`` where a violation
+    is ``(call, lower_or_arg1, upper_or_arg2)``.  Calls inside *uid* itself are
+    excluded: those are covered by the rank argument.
     """
+    if isinstance(target, int):
+        target = ("const", target)
     entries: List[Tuple[App, list, Optional[Lam]]] = []
     seen: Set[int] = set()
 
     def add_calls(node: Node, lam: Optional[Lam]) -> None:
         calls: List[Tuple[App, list, int]] = []
         _collect_foreign_calls(node, [], calls)
-        for call, path, target in calls:
-            if target != uid or id(call) in seen:
+        for call, path, target_uid in calls:
+            if target_uid != uid or id(call) in seen:
                 continue
             seen.add(id(call))
             entries.append((call, path, lam))
@@ -100,6 +104,8 @@ def _precondition_call_sites(program: Node, funcs: Dict[int, Lam], uid: int,
 
     checked = 0
     violations: List[Tuple[App, Optional[int], Optional[int]]] = []
+    oidx = (lam_target.param_bindings.index(target[1])
+            if target[0] == "param" and lam_target is not None else None)
     for call, path, lam in entries:
         if not _path_satisfiable(path):
             continue
@@ -109,6 +115,63 @@ def _precondition_call_sites(program: Node, funcs: Dict[int, Lam], uid: int,
             continue
         param_uids = ({b.uid for b in lam.param_bindings}
                       if lam is not None else set())
+        if target[0] == "param":
+            _kind, _other, rel_off = target
+            if oidx is None or len(call.args) <= oidx:
+                violations.append((call, None, None))
+                continue
+            a1 = _affine_of(call.args[pidx], param_uids)
+            a2 = _affine_of(call.args[oidx], param_uids)
+            if a1 is None or a2 is None:
+                violations.append((call, None, None))
+                continue
+            u1, off1 = a1
+            u2, off2 = a2
+            # Need (u1 + off1) >= (u2 + off2) + rel_off  (decreasing)
+            # or   (u1 + off1) <= (u2 + off2) + rel_off  (increasing).
+            need = rel_off + off2 - off1
+            if u1 is None and u2 is None:
+                ok = (0 >= need) if direction == "decreasing" else (0 <= need)
+                if ok:
+                    continue
+                violations.append((call, off1, off2))
+                continue
+            if u1 is not None and u1 == u2:
+                ok = (0 >= need) if direction == "decreasing" else (0 <= need)
+                if ok:
+                    continue
+                violations.append((call, None, None))
+                continue
+            if lam is not None:
+                if u1 is not None and u2 is not None:
+                    b1 = next((b for b in lam.param_bindings if b.uid == u1), None)
+                    b2 = next((b for b in lam.param_bindings if b.uid == u2), None)
+                    if b1 is not None and b2 is not None:
+                        v1 = _param_var_node(b1)
+                        v2 = _param_var_node(b2)
+                        neg_op = "<" if direction == "decreasing" else ">"
+                        neg_check = (_comparison_node(neg_op, v1, _shift_node(v2, need)), True)
+                        if not _path_satisfiable(list(path) + [neg_check]):
+                            continue
+                elif u1 is None and u2 is not None:
+                    b2 = next((b for b in lam.param_bindings if b.uid == u2), None)
+                    if b2 is not None:
+                        v2 = _param_var_node(b2)
+                        neg_op = ">" if direction == "decreasing" else "<"
+                        neg_check = (_comparison_node(neg_op, v2, Lit(-need)), True)
+                        if not _path_satisfiable(list(path) + [neg_check]):
+                            continue
+                elif u1 is not None and u2 is None:
+                    b1 = next((b for b in lam.param_bindings if b.uid == u1), None)
+                    if b1 is not None:
+                        v1 = _param_var_node(b1)
+                        neg_op = "<" if direction == "decreasing" else ">"
+                        neg_check = (_comparison_node(neg_op, v1, Lit(need)), True)
+                        if not _path_satisfiable(list(path) + [neg_check]):
+                            continue
+            violations.append((call, None, None))
+            continue
+        threshold = target[1]
         bounds = _arg_const_bounds(call.args[pidx], path, param_uids)
         if bounds is None:
             violations.append((call, None, None))
@@ -147,11 +210,23 @@ def _binding_used_as_value(program: Node, uid: int) -> bool:
     # occurrence inside the definition is not counted by ``walk`` either.
     return total > direct
 
-def _precondition_text(param: Binding, direction: str, threshold: int) -> str:
+def _precondition_text(param: Binding, direction: str, target) -> str:
     op = ">=" if direction == "decreasing" else "<="
+    if isinstance(target, tuple) and target[0] == "param":
+        _kind, other, offset = target
+        if offset == 0:
+            return f"{param.name} {op} {other.name}"
+        sign = "+" if offset > 0 else "-"
+        return f"{param.name} {op} {other.name} {sign} {abs(offset)}"
+    threshold = target[1] if isinstance(target, tuple) else target
     return f"{param.name} {op} {threshold}"
 
-def _describe_call_arg(param: Binding, low, high) -> str:
+def _describe_call_arg(param: Binding, low, high, target=None) -> str:
+    if isinstance(target, tuple) and target[0] == "param":
+        other = target[1]
+        if low is not None and high is not None:
+            return f"{param.name} = {low}, {other.name} = {high}"
+        return f"unproved {param.name}, {other.name}"
     if low is not None and high is not None and low == high:
         return f"{param.name} = {low}"
     if low is not None and high is not None:
@@ -270,20 +345,20 @@ def check_halting(program: Node, source: str = "<input>",
             info.reason = reason
             pre = _precondition_proof(lam, pairs)
             if pre is not None:
-                param, direction, threshold = pre
+                param, direction, target = pre
                 pidx = lam.param_bindings.index(param)
                 checked, violations = _precondition_call_sites(
-                    program, funcs, uid, pidx, direction, threshold)
+                    program, funcs, uid, pidx, direction, target, lam)
                 info.checked = checked
                 info.violations = violations
-                info.precondition = (param, direction, threshold)
+                info.precondition = (param, direction, target)
                 if not violations:
                     if _binding_used_as_value(program, uid):
                         # Indirect call sites exist that the check cannot see.
                         info.precondition = None
                         info.reason = (
                             "termination holds only under the precondition "
-                            f"'{_precondition_text(param, direction, threshold)}'"
+                            f"'{_precondition_text(param, direction, target)}'"
                             ", but the function is used as a value so its call "
                             "sites cannot be checked")
                         statuses[uid] = info
@@ -342,8 +417,8 @@ def check_halting(program: Node, source: str = "<input>",
         loc = node.loc
         if info.kind == "conditional":
             if explain and info.precondition is not None:
-                param, direction, threshold = info.precondition
-                text = _precondition_text(param, direction, threshold)
+                param, direction, target = info.precondition
+                text = _precondition_text(param, direction, target)
                 print(f"halting: '{name}' proved under precondition '{text}' "
                       f"by descent on parameter '{param.name}' "
                       f"({info.checked} call site"
@@ -351,8 +426,8 @@ def check_halting(program: Node, source: str = "<input>",
                       file=__import__("sys").stderr)
             continue
         if info.kind == "unproved" and info.precondition is not None:
-            param, direction, threshold = info.precondition
-            text = _precondition_text(param, direction, threshold)
+            param, direction, target = info.precondition
+            text = _precondition_text(param, direction, target)
             witness = ""
             if info.violations:
                 call, low, high = info.violations[0]
@@ -360,7 +435,7 @@ def check_halting(program: Node, source: str = "<input>",
                 where = (f"{cloc.source}:{cloc.line}:{cloc.col}"
                          if cloc is not None else "<unknown>")
                 witness = (f"; witness: call at {where} passes "
-                           f"{_describe_call_arg(param, low, high)}, outside "
+                           f"{_describe_call_arg(param, low, high, target)}, outside "
                            f"the proved precondition {text}")
             messages.append(
                 f"{loc.source}:{loc.line}:{loc.col}: warning: recursion in "

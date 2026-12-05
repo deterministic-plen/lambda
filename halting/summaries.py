@@ -30,6 +30,8 @@ _SUMMARY_MAX_OUTCOMES = 48
 
 _SUMMARY_MAX_DEPTH = 120
 
+_SUMMARY_MAX_OFFSET = 16
+
 class _SummaryLimit(Exception):
     """The restricted fragment gave up (too many paths / rules)."""
 
@@ -112,36 +114,34 @@ def _guard_limit_max(limit) -> Optional[int]:
 def _guard_wrap_safe(rule: _SummaryRule) -> bool:
     """Whether the summary offset cannot be produced by machine overflow.
 
-    A rule ``ret = param + 1`` is only trusted when its guard keeps the
-    parameter strictly below a representable ceiling (so ``param + 1`` cannot
-    wrap past ``INT_MAX``); the symmetric condition applies to ``-1``.  Zero
-    offsets need no bound.  Without this check a caller could use a relation
-    that only holds in the mathematical integers, which would be unsound for
-    machine arithmetic.
+    A rule ``ret = param + k`` (``k > 0``) is only trusted when its guard keeps
+    ``param + k <= INT_MAX`` (e.g. ``param <= limit + off`` with
+    ``ceiling + off + k <= INT_MAX``); the symmetric condition applies to
+    negative offsets ``k < 0`` relative to ``INT_MIN``.  Zero offsets need no
+    bound.  Without this check a caller could use a relation that only holds in
+    the mathematical integers, which would be unsound for machine arithmetic.
     """
     if rule.offset == 0:
         return True
     if rule.offset > 0:
         for fact in rule.guard:
-            if fact.direction != "<=" or fact.offset > -1:
+            if fact.direction != "<=":
                 continue
-            # p <= limit + off with off <= -1 means p < limit, so
-            # p + 1 <= limit, which is representable when limit <= INT_MAX.
+            # p <= limit + off implies p + k <= ceiling + off + k.
             ceiling = _guard_limit_max(fact.limit)
-            if ceiling is not None and ceiling <= _INT_MAX:
+            if ceiling is not None and ceiling + fact.offset + rule.offset <= _INT_MAX:
                 return True
         return False
-    # Negative offset: need p - 1 to stay representable from below.
+    # Negative offset: need p + rule.offset >= INT_MIN.
     for fact in rule.guard:
         if fact.direction != ">=":
             continue
         if fact.limit[0] == "const":
-            if fact.limit[1] + fact.offset > _INT_MIN:
+            if fact.limit[1] + fact.offset + rule.offset >= _INT_MIN:
                 return True
         else:
-            # limit is a non-negative length; len + off > INT_MIN holds for
-            # any off > INT_MIN.
-            if fact.offset > _INT_MIN:
+            # limit is a non-negative length (>= 0); len + off + k >= INT_MIN.
+            if fact.offset + rule.offset >= _INT_MIN:
                 return True
     return False
 
@@ -625,9 +625,9 @@ class _SummaryEngine:
                 for relation, param_uid, offset in relations:
                     if param_uid not in param_uids:
                         continue
-                    if abs(offset) > 1:
-                        # The restricted fragment only summarises unit cursor
-                        # advances; larger jumps are not wrap-checked here.
+                    if abs(offset) > _SUMMARY_MAX_OFFSET:
+                        # Keep summary step offsets bounded while supporting
+                        # multi-byte/stride cursor advances.
                         continue
                     if relation != "eq" and offset == 0 and not facts:
                         continue
@@ -973,15 +973,28 @@ def _path_entails_guard(path: list, base_uid: int, affine_offset: int,
         return _entries_imply_lower(lowers, target_key, limit_off)
     return _entries_imply_upper(uppers, target_key, limit_off)
 
-def _entry_len_key(expr: Node) -> Optional[tuple]:
-    """``("len", param_uid, prim)`` if *expr* is a length atom, else None."""
+def _entry_len_key_offset(expr: Node) -> Optional[Tuple[tuple, int]]:
+    """``(("len", param_uid, prim), offset)`` for a (possibly shifted) length atom."""
     node = _strip_alias(expr)
     b, args = _app_parts(node)
-    if b is None or b.kind != PRIM or b.name not in _LEN_PRIMS or len(args) != 1:
+    if b is not None and b.kind == PRIM and b.name in _LEN_PRIMS and len(args) == 1:
+        inner = _strip_alias(args[0])
+        if isinstance(inner, Var) and inner.binding is not None:
+            return (("len", inner.binding.uid, b.name), 0)
         return None
-    inner = _strip_alias(args[0])
-    if isinstance(inner, Var) and inner.binding is not None:
-        return ("len", inner.binding.uid, b.name)
+    if b is not None and b.kind == PRIM and b.name in ("+", "-") and len(args) == 2:
+        base = _entry_len_key_offset(args[0])
+        const = _const_value(args[1])
+        if base is not None and const is not None:
+            delta = const if b.name == "+" else -const
+            return (base[0], base[1] + delta)
+    return None
+
+def _entry_len_key(expr: Node) -> Optional[tuple]:
+    """``("len", param_uid, prim)`` if *expr* is an unshifted length atom, else None."""
+    info = _entry_len_key_offset(expr)
+    if info is not None and info[1] == 0:
+        return info[0]
     return None
 
 def _entries_imply_lower(entries, target_key, need_off: int) -> bool:
@@ -997,8 +1010,9 @@ def _entries_imply_lower(entries, target_key, need_off: int) -> bool:
                 if beta + 1 >= need_off:
                     return True
         else:
-            if (_entry_len_key(expr) == target_key
-                    and entry_off + 1 >= need_off):
+            len_info = _entry_len_key_offset(expr)
+            if (len_info is not None and len_info[0] == target_key
+                    and len_info[1] + entry_off + 1 >= need_off):
                 return True
     return False
 
@@ -1012,8 +1026,9 @@ def _entries_imply_upper(entries, target_key, need_off: int) -> bool:
                 if beta - 1 <= need_off:
                     return True
         else:
-            if (_entry_len_key(expr) == target_key
-                    and entry_off - 1 <= need_off):
+            len_info = _entry_len_key_offset(expr)
+            if (len_info is not None and len_info[0] == target_key
+                    and len_info[1] + entry_off - 1 <= need_off):
                 return True
     return False
 
@@ -1060,9 +1075,11 @@ def _summary_rank_proof(lam: Lam, pairs: List[Tuple[App, list]]) -> Optional[str
         if not _is_int_type(param.type):
             continue
         calls: List[App] = []
+        call_paths: List[list] = []
         lowers_by_call = []
         uppers_by_call = []
         directions = []
+        steps: List[int] = []
         for call, path in pairs:
             if pidx >= len(call.args):
                 directions = []
@@ -1074,8 +1091,10 @@ def _summary_rank_proof(lam: Lam, pairs: List[Tuple[App, list]]) -> Optional[str
             lo, hi = bounds
             if lo is not None and lo >= 1:
                 directions.append("up")
+                steps.append(lo)
             elif hi is not None and hi <= -1:
                 directions.append("down")
+                steps.append(hi)
             else:
                 directions = []
                 break
@@ -1083,26 +1102,27 @@ def _summary_rank_proof(lam: Lam, pairs: List[Tuple[App, list]]) -> Optional[str
             lowers_by_call.append(lowers)
             uppers_by_call.append(uppers)
             calls.append(call)
+            call_paths.append(path)
         if not directions:
             continue
         if all(d == "up" for d in directions):
-            if _stable_bound_proof(lam, calls, uppers_by_call,
-                                   decreasing=False):
+            if _stable_bound_proof(lam, calls, uppers_by_call, steps,
+                                   decreasing=False, paths=call_paths):
                 return param.name
         elif all(d == "down" for d in directions):
-            if _stable_bound_proof(lam, calls, lowers_by_call,
-                                   decreasing=True):
+            if _stable_bound_proof(lam, calls, lowers_by_call, steps,
+                                   decreasing=True, paths=call_paths):
                 return param.name
     return None
 
-def _stable_bound_proof(lam: Lam, calls: List[App], bounds_by_call, *,
-                        decreasing: bool) -> bool:
-    """Constant-or-stable bound proof for summary-derived unit steps."""
+def _stable_bound_proof(lam: Lam, calls: List[App], bounds_by_call,
+                        steps: List[int], *, decreasing: bool,
+                        paths: Optional[List[list]] = None) -> bool:
+    """Constant-or-stable bound proof for summary-derived steps."""
     # A single stable non-constant bound shared by every call is the target
     # case: rank = bound - p (ascending) or p - bound (descending).
     if _common_stable_bound(lam, calls, bounds_by_call, decreasing=decreasing,
-                            steps=[-1] * len(calls) if decreasing
-                            else [1] * len(calls)):
+                            steps=steps, paths=paths):
         return True
     # Constant bounds: rank is above zero at every call and drops per call.
     bests: List[int] = []
@@ -1118,18 +1138,21 @@ def _stable_bound_proof(lam: Lam, calls: List[App], bounds_by_call, *,
             return False
         bests.append(best)
     if decreasing:
-        return min(bests) >= _INT_MIN
-    return max(bests) <= _INT_MAX
+        return min(beta + 1 + step for beta, step in zip(bests, steps)) >= _INT_MIN
+    return max(beta + step - 1 for beta, step in zip(bests, steps)) <= _INT_MAX
 
 def _precondition_proof(lam: Lam, pairs: List[Tuple[App, list]]):
-    """Prove termination under a one-sided precondition on one integer param.
+    """Prove termination under a one-sided or relational integer precondition.
 
-    Returns ``(param, direction, threshold)`` where the precondition is
-    ``param >= threshold`` (decreasing walk) or ``param <= threshold``
-    (increasing walk), or None.  The proof is: on every recursive-call path,
-    under the precondition, the parameter is at least one (or k) steps away
-    from the threshold, so the measure stays non-negative and strictly
-    decreases.
+    Returns ``(param, direction, target)`` where ``target`` is either:
+    * ``("const", threshold)`` for ``param >= threshold`` (decreasing) or
+      ``param <= threshold`` (increasing), or
+    * ``("param", other_param, offset)`` for ``param >= other_param + offset``
+      (decreasing) or ``param <= other_param + offset`` (increasing).
+
+    The proof is: on every recursive-call path, under the precondition, the
+    parameter is at least one (or k) steps away from the boundary, so the
+    measure stays non-negative and strictly decreases.
     """
     if not pairs:
         return None
@@ -1152,7 +1175,8 @@ def _precondition_proof(lam: Lam, pairs: List[Tuple[App, list]]):
         increasing = all(step > 0 for step in steps)
         if not decreasing and not increasing:
             continue
-        candidates = _precondition_candidates(param.uid, [p for _c, p in pairs])
+        paths = [p for _c, p in pairs]
+        candidates = _precondition_candidates(param.uid, paths)
         # Try the weakest sufficient precondition first: the smallest lower
         # threshold for a descending walk, the largest upper threshold for an
         # ascending one.  This maximises the chance that call sites satisfy it.
@@ -1163,15 +1187,97 @@ def _precondition_proof(lam: Lam, pairs: List[Tuple[App, list]]):
         for threshold in candidates:
             if decreasing:
                 ok = _decreasing_precondition_holds(param.uid, threshold, steps,
-                                                    [p for _c, p in pairs])
+                                                    paths)
                 if ok:
-                    return (param, "decreasing", threshold)
+                    return (param, "decreasing", ("const", threshold))
             else:
                 ok = _increasing_precondition_holds(param.uid, threshold, steps,
-                                                    [p for _c, p in pairs])
+                                                    paths)
                 if ok:
-                    return (param, "increasing", threshold)
+                    return (param, "increasing", ("const", threshold))
+        # Relational precondition against an invariant Int parameter
+        # (e.g. ``i <= lim`` or ``n >= lo``).
+        for oidx, other in enumerate(lam.param_bindings):
+            if oidx == pidx or not _is_int_type(other.type):
+                continue
+            if not all(oidx < len(call.args)
+                       and _canonical_uid(call.args[oidx]) == other.uid
+                       for call, _path in pairs):
+                continue
+            rel_offsets = _relational_candidates(param.uid, other.uid, paths)
+            if decreasing:
+                for off in sorted(rel_offsets):
+                    if _decreasing_rel_precondition_holds(
+                            param, other, off, steps, paths):
+                        return (param, "decreasing", ("param", other, off))
+            else:
+                for off in sorted(rel_offsets, reverse=True):
+                    if _increasing_rel_precondition_holds(
+                            param, other, off, steps, paths):
+                        return (param, "increasing", ("param", other, off))
     return None
+
+def _relational_candidates(param_uid: int, other_uid: int,
+                           paths: List[list]) -> List[int]:
+    deltas: Set[int] = {0}
+    for path in paths:
+        for fact, _truth in path:
+            cmp = _comparison(fact)
+            if cmp is None:
+                continue
+            _op, left, right = cmp
+            if ((_canonical_uid(left) == param_uid
+                 and _canonical_uid(right) == other_uid)
+                    or (_canonical_uid(right) == param_uid
+                        and _canonical_uid(left) == other_uid)):
+                deltas.update((-1, 0, 1))
+    return sorted(deltas)
+
+def _shift_node(node: Node, offset: int) -> Node:
+    if offset == 0:
+        return node
+    op = "+" if offset > 0 else "-"
+    fn = Var(op)
+    fn.binding = Binding(op, PRIM)
+    return App(fn, [node, Lit(abs(offset))])
+
+def _decreasing_rel_precondition_holds(param: Binding, other: Binding,
+                                       offset: int, steps: List[int],
+                                       paths: List[list]) -> bool:
+    # Unit descent with offset >= 0 ensures param >= other + offset + 1
+    # >= INT_MIN + 1 on every recursive call, so param - 1 never underflows.
+    if offset < 0 or any(-step != 1 for step in steps):
+        return False
+    pvar = _param_var_node(param)
+    ovar = _param_var_node(other)
+    for step, path in zip(steps, paths):
+        k = -step
+        extra = [
+            (_comparison_node(">=", pvar, _shift_node(ovar, offset)), True),
+            (_comparison_node("<=", pvar, _shift_node(ovar, offset + k - 1)), True),
+        ]
+        if _path_satisfiable(list(path) + extra):
+            return False
+    return True
+
+def _increasing_rel_precondition_holds(param: Binding, other: Binding,
+                                       offset: int, steps: List[int],
+                                       paths: List[list]) -> bool:
+    # Unit ascent with offset <= 0 ensures param <= other + offset - 1
+    # <= INT_MAX - 1 on every recursive call, so param + 1 never overflows.
+    if offset > 0 or any(step != 1 for step in steps):
+        return False
+    pvar = _param_var_node(param)
+    ovar = _param_var_node(other)
+    for step, path in zip(steps, paths):
+        k = step
+        extra = [
+            (_comparison_node("<=", pvar, _shift_node(ovar, offset)), True),
+            (_comparison_node(">=", pvar, _shift_node(ovar, offset - k + 1)), True),
+        ]
+        if _path_satisfiable(list(path) + extra):
+            return False
+    return True
 
 def _precondition_candidates(param_uid: int, paths: List[list]) -> List[int]:
     values: Set[int] = {0}

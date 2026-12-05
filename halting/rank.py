@@ -102,7 +102,7 @@ def _path_bounds(param_uid: int, path: list):
     lower = None
     upper = None
     nonempty = False
-    for fact, truth in path:
+    for fact, truth in _expand_path(path):
         if isinstance(fact, _MatchArmFact):
             if not truth or _canonical_uid(fact.subject) != param_uid:
                 continue
@@ -206,6 +206,91 @@ def _length_expr(string: Node, prim_name: str, loc) -> Node:
     fn.binding = Binding(prim_name, PRIM, loc=loc)
     return App(fn, [string], loc)
 
+def _expand_path(path: list) -> list:
+    """Flatten conjunctive boolean guards (``and``/``or``/``not``) in *path*."""
+    out: list = []
+    stack = list(reversed(path))
+    while stack:
+        fact, truth = stack.pop()
+        if isinstance(fact, Node):
+            b, args = _app_parts(_strip_alias(fact))
+            if b is not None and b.kind == PRIM:
+                if b.name == "and" and truth and len(args) == 2:
+                    stack.append((args[1], True))
+                    stack.append((args[0], True))
+                    continue
+                if b.name == "or" and not truth and len(args) == 2:
+                    stack.append((args[1], False))
+                    stack.append((args[0], False))
+                    continue
+                if b.name == "not" and len(args) == 1:
+                    stack.append((args[0], not truth))
+                    continue
+        out.append((fact, truth))
+    return out
+
+def _expr_min_value(expr: Node, path: list) -> Optional[int]:
+    """Conservative concrete lower bound for *expr* along *path*."""
+    expr = _strip_alias(expr)
+    const = _const_value(expr)
+    if const is not None:
+        return const
+    b, args = _app_parts(expr)
+    if (b is not None and b.kind == PRIM and len(args) == 1
+            and b.name in ("str-byte-length", "str-codepoint-length",
+                           "str-len", "arrayf-length", "arrayi-length",
+                           "arrayb-length")):
+        return 0
+    if isinstance(expr, Var) and expr.binding is not None:
+        lowers, _uppers, _nonempty = _path_rank_bounds(expr.binding.uid, path)
+        best: Optional[int] = None
+        for lexpr, loff in lowers:
+            lc = _const_value(lexpr)
+            if lc is not None:
+                val = lc + loff + 1
+                best = val if best is None else max(best, val)
+        return best
+    if b is not None and b.kind == PRIM and len(args) == 2:
+        c = _const_value(args[1])
+        base = _expr_min_value(args[0], path)
+        if base is not None and c is not None:
+            if b.name == "+":
+                return base + c
+            if b.name == "-":
+                return base - c
+    return None
+
+def _expr_max_value(expr: Node, path: list) -> Optional[int]:
+    """Conservative concrete upper bound for *expr* along *path*."""
+    expr = _strip_alias(expr)
+    const = _const_value(expr)
+    if const is not None:
+        return const
+    b, args = _app_parts(expr)
+    if (b is not None and b.kind == PRIM and len(args) == 1
+            and b.name in ("str-byte-length", "str-codepoint-length",
+                           "str-len", "arrayf-length", "arrayi-length",
+                           "arrayb-length")):
+        return _INT_MAX
+    if isinstance(expr, Var) and expr.binding is not None:
+        _lowers, uppers, _nonempty = _path_rank_bounds(expr.binding.uid, path)
+        best: Optional[int] = None
+        for uexpr, uoff in uppers:
+            uc = _const_value(uexpr)
+            if uc is not None:
+                val = uc + uoff - 1
+                best = val if best is None else min(best, val)
+        return best
+    if b is not None and b.kind == PRIM and len(args) == 2:
+        c = _const_value(args[1])
+        base = _expr_max_value(args[0], path)
+        if base is not None and c is not None:
+            if b.name == "+":
+                return base + c
+            if b.name == "-":
+                return base - c
+    return None
+
 def _path_rank_bounds(param_uid: int, path: list):
     """Strict bound entries for *param_uid* along *path*.
 
@@ -216,7 +301,7 @@ def _path_rank_bounds(param_uid: int, path: list):
     lowers: List[Tuple[Node, int]] = []
     uppers: List[Tuple[Node, int]] = []
     nonempty = False
-    for fact, truth in path:
+    for fact, truth in _expand_path(path):
         if isinstance(fact, _MatchArmFact):
             if not truth or _canonical_uid(fact.subject) != param_uid:
                 continue
@@ -289,6 +374,66 @@ def _path_satisfiable(path: list) -> bool:
     empty_state: Dict[int, bool] = {}
     matched: Dict[int, Set[tuple]] = {}
     negated: Dict[int, Set[tuple]] = {}
+    # Two-variable difference constraints over ordered pairs (u, v) with u < v,
+    # representing bounds on ``u - v``.
+    rel_lowers: Dict[Tuple[int, int], Tuple[int, bool]] = {}
+    rel_uppers: Dict[Tuple[int, int], Tuple[int, bool]] = {}
+    rel_equals: Dict[Tuple[int, int], int] = {}
+    rel_disequals: Set[Tuple[int, int, int]] = set()
+
+    def add_rel_lower(u: int, v: int, delta: int, strict: bool) -> None:
+        if u < v:
+            pair = (u, v)
+            cur = rel_lowers.get(pair)
+            if (cur is None or delta > cur[0]
+                    or (delta == cur[0] and strict and not cur[1])):
+                rel_lowers[pair] = (delta, strict)
+        else:
+            pair = (v, u)
+            nd = -delta
+            cur = rel_uppers.get(pair)
+            if (cur is None or nd < cur[0]
+                    or (nd == cur[0] and strict and not cur[1])):
+                rel_uppers[pair] = (nd, strict)
+
+    def add_rel_upper(u: int, v: int, delta: int, strict: bool) -> None:
+        if u < v:
+            pair = (u, v)
+            cur = rel_uppers.get(pair)
+            if (cur is None or delta < cur[0]
+                    or (delta == cur[0] and strict and not cur[1])):
+                rel_uppers[pair] = (delta, strict)
+        else:
+            pair = (v, u)
+            nd = -delta
+            cur = rel_lowers.get(pair)
+            if (cur is None or nd > cur[0]
+                    or (nd == cur[0] and strict and not cur[1])):
+                rel_lowers[pair] = (nd, strict)
+
+    def record_rel(u: int, v: int, rop: str, delta: int) -> bool:
+        """Record ``u rop v + delta``; return False on immediate clash."""
+        if rop == "<":
+            add_rel_upper(u, v, delta, True)
+        elif rop == "<=":
+            add_rel_upper(u, v, delta, False)
+        elif rop == ">":
+            add_rel_lower(u, v, delta, True)
+        elif rop == ">=":
+            add_rel_lower(u, v, delta, False)
+        elif rop == "==":
+            pair = (u, v) if u < v else (v, u)
+            val = delta if u < v else -delta
+            if pair in rel_equals and rel_equals[pair] != val:
+                return False
+            rel_equals[pair] = val
+        elif rop == "!=":
+            pair = (u, v) if u < v else (v, u)
+            val = delta if u < v else -delta
+            if pair in rel_equals and rel_equals[pair] == val:
+                return False
+            rel_disequals.add((pair[0], pair[1], val))
+        return True
 
     def add_lower(uid: int, value: int, strict: bool) -> None:
         current = lowers.get(uid)
@@ -328,6 +473,31 @@ def _path_satisfiable(path: list) -> bool:
         ru = _canonical_uid(right)
         lc = _const_value(left)
         rc = _const_value(right)
+        if lu is not None and ru is not None and lu != ru:
+            rop = op if truth else _NEGATE_OP[op]
+            if not record_rel(lu, ru, rop, 0):
+                return False
+            continue
+        # Two-variable affine comparison: ``u op (v +/- c)`` or ``(u +/- c) op v``.
+        handled_rel = False
+        for side_a, side_b, flip in ((left, right, False), (right, left, True)):
+            ua = _canonical_uid(side_a)
+            b_prim, b_args = _app_parts(_strip_alias(side_b))
+            if (ua is not None and b_prim is not None and b_prim.kind == PRIM
+                    and b_prim.name in ("+", "-") and len(b_args) == 2):
+                ub = _canonical_uid(b_args[0])
+                kc = _const_value(b_args[1])
+                if ub is not None and ub != ua and kc is not None:
+                    delta = kc if b_prim.name == "+" else -kc
+                    rop = _MIRROR_OP[op] if flip else op
+                    if not truth:
+                        rop = _NEGATE_OP[rop]
+                    if not record_rel(ua, ub, rop, delta):
+                        return False
+                    handled_rel = True
+                    break
+        if handled_rel:
+            continue
         if lu is not None and rc is not None and lu != ru:
             uid, value = lu, rc
         elif ru is not None and lc is not None and lu != ru:
@@ -401,6 +571,33 @@ def _path_satisfiable(path: list) -> bool:
             return False
         if keys & negated.get(uid, set()):
             return False
+    for pair, val in rel_equals.items():
+        if (pair[0], pair[1], val) in rel_disequals:
+            return False
+        lo = rel_lowers.get(pair)
+        hi = rel_uppers.get(pair)
+        if lo is not None and (val < lo[0] or (val == lo[0] and lo[1])):
+            return False
+        if hi is not None and (val > hi[0] or (val == hi[0] and hi[1])):
+            return False
+    for pair, (lo_val, lo_strict) in rel_lowers.items():
+        hi = rel_uppers.get(pair)
+        if hi is not None:
+            lo_eff = lo_val + (1 if lo_strict else 0)
+            hi_eff = hi[0] - (1 if hi[1] else 0)
+            if lo_eff > hi_eff:
+                return False
+    for u, v, val in rel_disequals:
+        pair = (u, v)
+        if pair in rel_equals:
+            continue
+        lo = rel_lowers.get(pair)
+        hi = rel_uppers.get(pair)
+        if lo is not None and hi is not None:
+            lo_eff = lo[0] + (1 if lo[1] else 0)
+            hi_eff = hi[0] - (1 if hi[1] else 0)
+            if lo_eff == hi_eff == val:
+                return False
     return True
 
 def _expr_key(node: Node) -> tuple:
@@ -431,34 +628,52 @@ def _const_beta(expr: Node, offset: int) -> Optional[int]:
     return beta
 
 def _common_stable_bound(lam: Lam, calls: List[App], bounds_by_call, *,
-                         decreasing: bool, steps: List[int]) -> bool:
+                         decreasing: bool, steps: List[int],
+                         paths: Optional[List[list]] = None) -> bool:
     """One stable bound expression shared by every call.
 
     In the mathematical integers a walk that always moves towards a fixed
     bound terminates.  The bound expression must have the same value at every
     recursive call (a stable expression), which is what makes it a single
-    well-founded rank.  Decreasing walks additionally need a *strict* bound
-    (``p > lo``): that is the direction where wrapping below the bound must be
-    impossible, and a one-step walk from ``p > lo`` never leaves the integers
-    between ``lo`` and ``p``.
+    well-founded rank.
+
+    To stay sound under 64-bit signed machine arithmetic:
+    * Decreasing walks with step ``-k`` (``k >= 1``) and bound
+      ``p > expr + offset`` are safe whenever ``k == 1 and offset == 0`` or
+      ``expr`` has a known lower bound ``min_val`` satisfying
+      ``min_val + offset + 1 - k >= INT_MIN``.
+    * Increasing walks with step ``k > 1`` and bound ``p < expr + offset``
+      require ``expr`` to have a known upper bound ``max_val`` satisfying
+      ``max_val + offset - 1 + k <= INT_MAX``.
     """
 
     if decreasing:
-        if any(step != -1 for step in steps):
+        if any(step >= 0 for step in steps):
             return False
     elif any(step <= 0 for step in steps):
         return False
     per_call = []
-    for call, bounds in zip(calls, bounds_by_call):
+    call_paths = paths if paths is not None else [[] for _ in calls]
+    for call, bounds, step, path in zip(calls, bounds_by_call, steps, call_paths):
         found = {}
         for expr, offset in bounds:
-            if decreasing and offset != 0:
-                continue
             if _const_value(expr) is not None:
                 continue
             expr = _strip_alias(expr)
             if not _stable_limit(expr, call, lam):
                 continue
+            if decreasing:
+                k = -step
+                if not (k == 1 and offset == 0):
+                    min_val = _expr_min_value(expr, path)
+                    if min_val is None or min_val + offset + 1 - k < _INT_MIN:
+                        continue
+            else:
+                k = step
+                if k > 1:
+                    max_val = _expr_max_value(expr, path)
+                    if max_val is None or max_val + offset - 1 + k > _INT_MAX:
+                        continue
             found[_expr_key(expr)] = expr
         if not found:
             return False
@@ -469,7 +684,8 @@ def _common_stable_bound(lam: Lam, calls: List[App], bounds_by_call, *,
     return bool(common)
 
 def _decreasing_proof(lam: Lam, calls: List[App], steps: List[int],
-                      lowers_by_call) -> bool:
+                      lowers_by_call,
+                      paths: Optional[List[list]] = None) -> bool:
     """Prove termination when every call strictly decreases the parameter."""
 
     # Constant bounds: choose one floor below which the descending walk cannot
@@ -493,12 +709,13 @@ def _decreasing_proof(lam: Lam, calls: List[App], steps: List[int],
             return True
 
     # Stable non-constant bounds: rank is ``p - lo`` and the call passes every
-    # variable of ``lo`` unchanged, so the rank drops by one per call.
+    # variable of ``lo`` unchanged, so the rank drops by ``-step`` per call.
     return _common_stable_bound(lam, calls, lowers_by_call, decreasing=True,
-                                steps=steps)
+                                steps=steps, paths=paths)
 
 def _increasing_proof(lam: Lam, calls: List[App], steps: List[int],
-                      uppers_by_call) -> bool:
+                      uppers_by_call,
+                      paths: Optional[List[list]] = None) -> bool:
     """Prove termination when every call strictly increases the parameter."""
 
     ceilings: List[int] = []
@@ -521,7 +738,7 @@ def _increasing_proof(lam: Lam, calls: List[App], steps: List[int],
             return True
 
     return _common_stable_bound(lam, calls, uppers_by_call, decreasing=False,
-                                steps=steps)
+                                steps=steps, paths=paths)
 
 def _pattern_child(arg: Node, param_uid: int, path: list) -> bool:
     """Whether *arg* is a pattern-bound inductive subterm of *param*.
@@ -930,6 +1147,7 @@ def _proved_param(lam: Lam, pidx: int, param: Binding,
     lowers_by_call = []
     uppers_by_call = []
     calls: List[App] = []
+    call_paths: List[list] = []
     for call, path in pairs:
         if pidx >= len(call.args):
             return False
@@ -938,13 +1156,14 @@ def _proved_param(lam: Lam, pidx: int, param: Binding,
             return False
         lowers, uppers, _nonempty = _path_rank_bounds(param.uid, path)
         calls.append(call)
+        call_paths.append(path)
         steps.append(step)
         lowers_by_call.append(lowers)
         uppers_by_call.append(uppers)
     if all(step < 0 for step in steps):
-        return _decreasing_proof(lam, calls, steps, lowers_by_call)
+        return _decreasing_proof(lam, calls, steps, lowers_by_call, call_paths)
     if all(step > 0 for step in steps):
-        return _increasing_proof(lam, calls, steps, uppers_by_call)
+        return _increasing_proof(lam, calls, steps, uppers_by_call, call_paths)
     # Calls that move the parameter in both directions cannot share one rank;
     # this is also the shape of a two-branch cycle.
     return False
