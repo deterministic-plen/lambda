@@ -1,0 +1,4 @@
+bad → (λa.
+  g → (λi. (arrayi-set a i 1))
+  (g 0))
+(bad (arrayi 2 0))

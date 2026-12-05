@@ -40,7 +40,7 @@ from errors import CompileError
 from parser import OP_CANON
 from runtime import RUNTIME_IR_DECLS
 from typecheck import (
-    BOX, F64, I64, TAdt, TArrayG, TCon, TFun, TList, TRecord, TSum, prune,
+    BOX, F64, I64, TAdt, TArrayG, TCon, TEnum, TFun, TList, TRecord, TSum, prune,
     rep_of,
 )
 
@@ -74,10 +74,23 @@ def _prune_unused_declarations(module: str) -> str:
         if m:
             type_indexes[idx] = m.group(1).lstrip("%")
     type_used = set()
+    type_deps: Dict[str, Set[str]] = {}
     for idx, line in enumerate(lines):
-        if idx in type_indexes or idx in decl_indexes:
+        if idx in decl_indexes:
             continue
-        type_used.update(re.findall(r"%([A-Za-z_][A-Za-z0-9_]*)", line))
+        refs = set(re.findall(r"%([A-Za-z_][A-Za-z0-9_]*)", line))
+        if idx in type_indexes:
+            type_deps[type_indexes[idx]] = refs - {type_indexes[idx]}
+            continue
+        type_used.update(refs)
+    # A type referenced only from another type definition is still required.
+    pending = list(type_used)
+    while pending:
+        name = pending.pop()
+        for dep in type_deps.get(name, ()):
+            if dep not in type_used:
+                type_used.add(dep)
+                pending.append(dep)
     out = []
     for idx, line in enumerate(lines):
         if idx in decl_indexes and decl_symbols[idx] not in used:
@@ -129,10 +142,18 @@ def _prune_unused_definitions(module: str) -> str:
     if not definitions:
         return module
     defined = {sym: (start, end) for start, end, sym in definitions}
-    # Roots: main plus every symbol mentioned outside a definition.
-    root_symbols = {"main"}
+    # Roots: main, compiler/linker anchor globals, plus every symbol mentioned
+    # outside a definition.  `@llvm.used` and `@llvm.global_ctors` must never
+    # be deleted merely because no generated function names them.
+    root_symbols = {"main", "llvm.used", "llvm.global_ctors"}
+    intervals = sorted((start, end) for start, end, _ in definitions)
+    cursor = 0
     for idx, line in enumerate(lines):
-        if any(start <= idx <= end for start, end, _ in definitions):
+        while cursor < len(intervals) and intervals[cursor][1] < idx:
+            cursor += 1
+        covered = (cursor < len(intervals)
+                   and intervals[cursor][0] <= idx <= intervals[cursor][1])
+        if covered:
             continue
         root_symbols.update(_SYMBOL_RE.findall(line))
     kept = set()
@@ -147,27 +168,11 @@ def _prune_unused_definitions(module: str) -> str:
         for ref in _SYMBOL_RE.findall(body):
             if ref in defined and ref not in kept:
                 work.append(ref)
-    out = []
-    for idx, line in enumerate(lines):
-        remove = False
-        for start, end, sym in definitions:
-            if start == idx and sym not in kept:
-                remove = True
-                break
-        if remove:
-            continue
-        # Skip the body of a removed function/definition that starts earlier.
-        skip = False
-        for start, end, sym in definitions:
-            if start < idx <= end and sym not in kept:
-                skip = True
-                break
-        if skip:
-            continue
-        out.append(line)
-    # Remove the definition line itself if its symbol was not kept.
-    # (The loop above already handles start indexes.)
-    return "".join(out)
+    removed = bytearray(len(lines))
+    for start, end, sym in definitions:
+        if sym not in kept:
+            removed[start:end + 1] = b"\x01" * (end - start + 1)
+    return "".join(line for idx, line in enumerate(lines) if not removed[idx])
 
 def _scalar_array_kind(t) -> Optional[str]:
     """Return 'i'/'f'/'b' when *t* can use a specialized flat array."""
@@ -259,6 +264,7 @@ OP_FN = {
     "str_to_utf16le_bytes": "@lambda_op_str_to_utf16le_bytes",
     "utf16le_bytes_to_str": "@lambda_op_utf16le_bytes_to_str",
     "read_file_bytes": "@lambda_op_read_file_bytes",
+    "read_file_io": "@lambda_read_file_io",
     "argc": "@lambda_op_argc_prim",
     "write_file": "@lambda_op_write_file",
     "print": "@lambda_op_print", "println": "@lambda_op_println",
@@ -296,6 +302,21 @@ OP_FN = {
     "arrayb_length": "@lambda_op_arrayb_length", "arrayb_clone": "@lambda_op_arrayb_clone",
     "arrayf_get_ro": "@lambda_op_arrayf_get", "arrayi_get_ro": "@lambda_op_arrayi_get",
     "arrayb_get_ro": "@lambda_op_arrayb_get",
+    "array_of": "@lambda_arrayg_of",
+    "array_new": "@lambda_op_arrayg_new",
+    "array_get": "@lambda_op_arrayg_get",
+    "array_set": "@lambda_op_arrayg_set",
+    "array_length": "@lambda_op_arrayg_length",
+    "array_clone": "@lambda_op_arrayg_clone",
+    "arrayf_sum": "@lambda_op_arrayf_sum",
+    "arrayi_sum": "@lambda_op_arrayi_sum",
+    "arrayf_get_unchecked": "@lambda_op_arrayf_get_unchecked",
+    "arrayf_pmap_into": "@lambda_op_arrayf_pmap_into",
+    "world_new": "@lambda_op_world_new",
+    "world_get": "@lambda_op_world_get",
+    "world_set": "@lambda_op_world_set",
+    "world_length": "@lambda_op_world_length",
+    "world_clone": "@lambda_op_world_clone",
     "arrayi_pmap": "@lambda_op_arrayi_pmap", "arrayf_pmap": "@lambda_op_arrayf_pmap",
     "arrayi_pmap_chunk": "@lambda_op_arrayi_pmap_chunk",
     "read_line": "@lambda_op_read_line",
@@ -358,8 +379,10 @@ def emit_retain_ir(b: IRBuilder, value: str, atomic: bool = False) -> None:
 
     Compiler-generated boxed values are never null (``nil`` is a real immortal
     value), so the fast path needs only a load/select/store.  Parallel programs
-    use the runtime's atomic functions instead."""
-    if atomic:
+    use the runtime's atomic functions instead.  ``LAMBDA_EXPLICIT_RC`` turns
+    every increment/decrement into an explicit runtime dup/drop call for the
+    RC-verification subset."""
+    if atomic or os.environ.get("LAMBDA_EXPLICIT_RC"):
         b.emit(f"call void @lambda_retain(%Value* {value})")
         return
     rcp = b.new_reg()
@@ -377,8 +400,9 @@ def emit_retain_ir(b: IRBuilder, value: str, atomic: bool = False) -> None:
 
 def emit_release_ir(b: IRBuilder, value: str, atomic: bool = False) -> None:
     """Inline the reference-count decrement; call the runtime only when the
-    last reference goes away.  Parallel programs use the atomic runtime."""
-    if atomic:
+    last reference goes away.  Parallel programs use the atomic runtime.
+    ``LAMBDA_EXPLICIT_RC`` emits the explicit drop call."""
+    if atomic or os.environ.get("LAMBDA_EXPLICIT_RC"):
         b.emit(f"call void @lambda_release(%Value* {value})")
         return
     free = b.new_label("rc_free")
@@ -426,6 +450,22 @@ class Storage:
         self.rep = rep
         self.name = name
         self.is_global = is_global
+
+
+class ArenaCleanup:
+    """Scope-exit release of an owned arena ``data`` value.
+
+    ``cleanup_stack`` entries are normally ``(ssa_name, immortal)`` pairs for
+    boxed values; arena values are tracked with this class instead so the
+    cleanup emitter knows to call the generated destructor for the right arena
+    and data type (PR-17 reference-counted arena reclaim).
+    """
+
+    __slots__ = ("reg", "rec")
+
+    def __init__(self, reg: str, rec: TAdt) -> None:
+        self.reg = reg
+        self.rec = rec
 
 
 class FunctionInfo:
@@ -527,9 +567,10 @@ class Compiler:
         self.adt_arenas = {}
         self.adt_widths = {}
         self.adt_words = {}
+        self.adt_printers: Dict[str, str] = {}
         self.value_functions: Set[int] = set()
 
-        self.type_defs: List[str] = ["%AdtArena = type { i64, i64, i64, i64*, i64, i64, i64* }"]
+        self.type_defs: List[str] = ["%AdtArena = type { i64, i64, i64, i64*, i64, i64, i64*, i64*, i64, i64, i64, i64, i64, i64, i64 }"]
         self.gpu_defs: List[str] = []
         self.gpu_ids: Dict[str, str] = {}
         self.globals: List[str] = []
@@ -565,6 +606,26 @@ class Compiler:
         self.inline_lambda_names: Dict[str, Lam] = {}
 
         self.string_counter = 0
+
+        # PR-17 arena reclamation state.  ``arena_rc_safe`` records which arena
+        # data types may own their reference-counted rows (scalar fields and
+        # rc-safe arena fields only); ``owned_return_fns`` records functions
+        # that provably return a freshly owned graph; ``owned_arena_uids`` is
+        # the set of local bindings of the function currently being generated
+        # that are owned and therefore released at scope exit.
+        self.arena_rc_safe: Dict[str, bool] = {}
+        self._arena_rc_inprogress: Set[str] = set()
+        self._owned_expr_memo: Dict[int, Optional[TAdt]] = {}
+        self.owned_return_fns: Dict[int, bool] = {}
+        self.owned_arena_uids: Dict[int, TAdt] = {}
+        self.arena_rc_active = False
+        self.arena_rc_disabled = os.environ.get("LAMBDA_NO_ARENA_RC") == "1"
+        self.arena_free_fns: Dict[str, str] = {}
+        # Constructor functions generated from a `data` declaration, mapped
+        # from their binding uid to the template DataCtor.  Calls to them are
+        # compiled as constructor expressions so field ownership (move a fresh
+        # result, retain a borrow) is handled in one place.
+        self.ctor_calls: Dict[int, DataCtor] = {}
 
     # ------------------------------------------------------------------
     # top-level setup
@@ -643,6 +704,134 @@ class Compiler:
 
         visit(program)
 
+    def verify_tag_dispatch(self, program: Node) -> None:
+        """Verify every typed tag dispatch covers exactly the variant set.
+
+        Type checking expands a default arm into every missing variant and
+        records ``pattern_tags``.  This pass re-checks the recorded set against
+        the subject type, so an under-approximated callee/variant set cannot
+        reach a switch whose default would be silently reachable.
+        """
+        for node in walk(program):
+            if not isinstance(node, Match) or node.subject.type is None:
+                continue
+            st = prune(node.subject.type)
+            tags = set(getattr(node, "pattern_tags", ()) or ())
+            if isinstance(st, TAdt):
+                all_tags = {tag for _v, tag, _fields in st.variants}
+            elif isinstance(st, TSum):
+                all_tags = {tag for _v, tag, _fields in st.variants}
+            else:
+                continue
+            if tags != all_tags:
+                raise CompileError(
+                    "tag-dispatch verifier: match arm tags "
+                    f"{sorted(tags)} do not cover {st.name} tags "
+                    f"{sorted(all_tags)}", node.loc)
+
+    def verify_defunctionalization(self, program: Node) -> None:
+        """Check the escape/inline invariants before code generation.
+
+        This is a compiler-internal verifier, not an LLVM pass: it asserts that
+        the set produced by ``_mark_function_values`` agrees with the inline
+        predicate used for each known higher-order call.  A function value that
+        escapes but was not marked is exactly the R1 null-closure class of bug.
+        """
+        problems: List[str] = []
+
+        def fail(node: Node, msg: str) -> None:
+            loc = getattr(node, "loc", None)
+            where = f"{loc.source}:{loc.line}:{loc.col}: " if loc else ""
+            problems.append(where + msg)
+
+        def visit(n: Node, direct_head: bool = False) -> None:
+            if isinstance(n, Var):
+                b = n.binding
+                if (b is not None and b.is_function and not direct_head
+                        and b.uid not in self.value_functions):
+                    fail(n, f"function value '{b.name}' escapes without a "
+                            f"top-level closure")
+                return
+            if isinstance(n, App):
+                head, args = self.flatten_app(n)
+                if isinstance(head, Var) and head.binding is not None \
+                        and head.binding.is_function and head.binding.lam is not None:
+                    lam = head.binding.lam
+                    arity = len(lam.param_bindings)
+                    if len(args) < arity and head.binding.uid not in self.value_functions:
+                        fail(n, f"partial application of '{head.binding.name}' "
+                                f"is not marked as a function value")
+                    ptypes = getattr(lam, "param_types", ())
+                    # Use a pure copy of the inline predicate here.  Calling
+                    # can_inline_higher_order would ensure_function() as a side
+                    # effect and change code-generation ordering before codegen.
+                    inline = (len(args) == arity
+                              and not any(getattr(lam, "param_borrows", ()) or ())
+                              and self.higher_order_inline_safe(lam))
+                    if inline:
+                        has_fn = False
+                        for a, pt in zip(args, ptypes):
+                            if isinstance(prune(pt), TFun):
+                                has_fn = True
+                                if self.inline_lambda_arg(a) is None:
+                                    inline = False
+                                    break
+                        inline = inline and has_fn
+                    skip_args = set()
+                    for idx, a in enumerate(args):
+                        pt = prune(ptypes[idx]) if idx < len(ptypes) else None
+                        if not isinstance(pt, TFun):
+                            continue
+                        actual = self.inline_lambda_arg(a)
+                        if inline and actual is None:
+                            fail(a, "inlined higher-order call has a "
+                                    "non-lambda function argument")
+                        if inline:
+                            skip_args.add(idx)
+                        elif (isinstance(a, Var) and a.binding is not None
+                                and a.binding.is_function
+                                and a.binding.uid not in self.value_functions):
+                            fail(a, f"function argument '{a.binding.name}' is "
+                                    f"not marked escaping, but the call is "
+                                    f"not inlinable")
+                    visit(head, direct_head=True)
+                    for idx, a in enumerate(args):
+                        if idx not in skip_args:
+                            visit(a)
+                    return
+                visit(head)
+                for a in args:
+                    visit(a)
+                return
+            if isinstance(n, Lam):
+                visit(n.body)
+                return
+            if isinstance(n, Block):
+                for d in n.defs:
+                    visit(d.value.body if isinstance(d.value, Lam) else d.value)
+                visit(n.body)
+                return
+            if isinstance(n, If):
+                visit(n.cond); visit(n.then); visit(n.else_); return
+            if isinstance(n, Match):
+                visit(n.subject)
+                for _, arm in n.arms:
+                    visit(arm)
+                return
+            if isinstance(n, Borrow):
+                visit(n.value)
+                return
+            for attr in ("args",):
+                args = getattr(n, attr, None)
+                if args is not None:
+                    for a in args:
+                        visit(a)
+
+        visit(program)
+        if problems:
+            raise CompileError(
+                "defunctionalization verifier failed:\n  " + "\n  ".join(problems))
+
     def _uses_parallel_primitives(self, program: Node) -> bool:
         for n in walk(program):
             if (isinstance(n, App) and isinstance(n.func, Var)
@@ -657,7 +846,10 @@ class Compiler:
     def compile_program(self, program: Node) -> str:
         if not isinstance(program, Block):
             program = Block([], program, program.loc)
-        self.atomic_rc = self._uses_parallel_primitives(program)
+        # The parallel suite needs an atomic-RC build even when the program
+        # under test does not itself use pmap; CI sets this explicitly.
+        self.atomic_rc = bool(os.environ.get("LAMBDA_ATOMIC_RC")) or (
+            self._uses_parallel_primitives(program))
         self.variant_tags = {}
         for block in walk(program):
             if not isinstance(block, Block):
@@ -667,7 +859,14 @@ class Compiler:
                     self.variant_tags[d.name] = (
                         d.value.enum_name, d.value.tag)
         self.value_functions = set()
+        self.legacy_product_names = set()
+        for block in walk(program):
+            for decl in getattr(block, "data_decls", ()):
+                if getattr(decl, "origin", "data") == "type":
+                    self.legacy_product_names.add(decl.name)
         self._mark_function_values(program)
+        self.verify_defunctionalization(program)
+        self.verify_tag_dispatch(program)
         self.record_schemas = {}
         for node in walk(program):
             if isinstance(node, RecordLit) and isinstance(node.type, TRecord):
@@ -688,6 +887,31 @@ class Compiler:
             wg = self.global_name("arena_words", name)
             self.adt_words[name] = wg
             self.top_globals.append(f"{wg} = internal global i64* null")
+        # Constructor functions from the data declarations: calling one is
+        # equivalent to building the DataCtor node directly, but that fact is
+        # what lets the arena ownership analysis see the construction.
+        for block in walk(program):
+            if not isinstance(block, Block):
+                continue
+            for d in block.defs:
+                if (d.binding is None or not isinstance(d.value, Lam)
+                        or not isinstance(d.value.body, DataCtor)):
+                    continue
+                if d.binding.kind != TOP_DEF:
+                    continue
+                lam = d.value
+                template = lam.body
+                if (template.data_name not in self.adt_schemas
+                        or template.variant != d.name):
+                    continue
+                params = getattr(lam, "param_bindings", ())
+                if len(template.args) != len(params):
+                    continue
+                if not all(isinstance(a, Var) and a.binding is p
+                           for a, p in zip(template.args, params)):
+                    continue
+                self.ctor_calls[d.binding.uid] = template
+        self._prepare_arena_reclamation(program)
         for name, rec in sorted(self.record_schemas.items()):
             field_types = []
             for _, ftype in rec.fields:
@@ -1091,6 +1315,605 @@ class Compiler:
         self.emit_inst(f"{data} = load i8*, i8** {datap}, !invariant.load !0")
         self.array_meta[value] = (length, data)
 
+    def _type_mentions_arena_data(self, t) -> bool:
+        t = prune(t)
+        if isinstance(t, TAdt):
+            return t.layout == "arena"
+        if isinstance(t, TFun):
+            return True
+        if isinstance(t, TList):
+            return self._type_mentions_arena_data(t.elem)
+        if isinstance(t, TArrayG):
+            return self._type_mentions_arena_data(t.elem)
+        return False
+
+    def _direct_children(self, node: Node) -> List[Node]:
+        out: List[Node] = []
+        slots = set()
+        for cls in type(node).__mro__:
+            slots.update(getattr(cls, "__slots__", ()))
+        for slot in slots:
+            if slot in ("loc", "binding", "type", "scheme", "def_node", "lam"):
+                continue
+            value = getattr(node, slot, None)
+            if isinstance(value, Node):
+                out.append(value)
+            elif isinstance(value, (list, tuple)):
+                out.extend(v for v in value if isinstance(v, Node))
+        return out
+
+    def _tail_expressions(self, node: Node) -> List[Node]:
+        if isinstance(node, Lam):
+            return []
+        if isinstance(node, Block):
+            return self._tail_expressions(node.body)
+        if isinstance(node, If):
+            return (self._tail_expressions(node.then)
+                    + self._tail_expressions(node.else_))
+        if isinstance(node, Match):
+            out: List[Node] = []
+            for _pat, arm in node.arms:
+                out.extend(self._tail_expressions(arm))
+            return out
+        if isinstance(node, Borrow):
+            return self._tail_expressions(node.value)
+        return [node]
+
+    def _contains_local_var(self, node: Node, uids: set) -> bool:
+        for n in walk(node):
+            if isinstance(n, Var) and n.binding is not None and n.binding.uid in uids:
+                return True
+        return False
+
+    def _arena_scope_candidate(self, lam: Lam) -> bool:
+        def dbg(msg):
+            if os.environ.get("LAMBDA_DEBUG_SCOPE"):
+                print("scope:", msg)
+        if self.dynamic or os.environ.get("LAMBDA_NO_ARENA_SCOPE") == "1":
+            dbg("disabled")
+            return False
+        body = lam.body
+        candidates = []
+        seen_blocks = set()
+
+        def collect_blocks(node: Node) -> None:
+            if isinstance(node, Lam):
+                return
+            if isinstance(node, Block):
+                if id(node) in seen_blocks:
+                    return
+                seen_blocks.add(id(node))
+                for d in node.defs:
+                    if (d.binding is not None and d.value.type is not None
+                            and isinstance(prune(d.value.type), TAdt)
+                            and prune(d.value.type).layout == "arena"):
+                        candidates.append(d.binding.uid)
+                    collect_blocks(d.value)
+                collect_blocks(node.body)
+                return
+            for child in self._direct_children(node):
+                collect_blocks(child)
+
+        collect_blocks(body)
+        if not candidates:
+            dbg("no candidate defs")
+            return False
+        dbg(f"candidates {candidates}")
+        candidate_uids = set(candidates)
+        parent: Dict[int, Node] = {}
+        nested_lam: Dict[int, bool] = {}
+        stack = [(body, None, False)]
+        while stack:
+            cur, par, inside = stack.pop()
+            if isinstance(cur, Lam):
+                inside = True
+            parent[id(cur)] = par
+            nested_lam[id(cur)] = inside
+            for child in self._direct_children(cur):
+                stack.append((child, cur, inside))
+        tail_ids = {id(t) for t in self._tail_expressions(body)}
+        for n in walk(body):
+            if not (isinstance(n, Var) and n.binding is not None
+                    and n.binding.uid in candidate_uids):
+                continue
+            if nested_lam.get(id(n)):
+                dbg("captured in lambda")
+                return False
+            par = parent.get(id(n))
+            if not isinstance(par, App) or n not in par.args:
+                dbg("unsafe use")
+                return False
+            b = par.func.binding if isinstance(par.func, Var) else None
+            if b is None or not b.is_function or b.def_node is None:
+                dbg("callee not direct function")
+                return False
+            callee = b.def_node.value
+            if not isinstance(callee, Lam):
+                dbg("callee not lambda")
+                return False
+            if not self.lambda_purity.get(id(callee), False):
+                dbg("callee not pure")
+                return False
+            pos = par.args.index(n)
+            if pos >= len(getattr(callee, "params", ())):
+                dbg("callee arity/borrow")
+                return False
+            # Data parameters are often scalar I64 values, for which borrow
+            # inference leaves param_borrows false.  Purity plus a non-data
+            # return type is the property the reset needs: the callee cannot
+            # retain or return the argument through a visible result.
+            if self._type_mentions_arena_data(callee.body.type):
+                dbg("callee returns data/function")
+                return False
+            if id(par) in tail_ids:
+                dbg("used in tail call")
+                return False
+        # No arena data may be passed to a tail call: the reset happens before
+        # that call and would free it while the callee can still observe it.
+        for tail in self._tail_expressions(body):
+            if isinstance(tail, App):
+                for arg in tail.args:
+                    if (arg.type is not None
+                            and self._type_mentions_arena_data(arg.type)):
+                        dbg("tail argument contains arena data")
+                        return False
+        read_only = {
+            "add", "sub", "mul", "div", "mod", "neg", "eq", "lt", "le", "gt",
+            "ge", "not", "and", "or", "arrayi-get", "arrayf-get", "arrayb-get",
+            "arrayi-get-ro", "arrayf-get-ro", "arrayb-get-ro", "arrayi-length",
+            "arrayf-length", "arrayb-length", "head", "tail", "empty?", "int->str",
+            "str->int", "str->list", "str-len", "str-byte-at", "str-codepoint-at",
+            "str-byte-length", "str-codepoint-length", "float->int", "int->float",
+        }
+        for app in (n for n in walk(body) if isinstance(n, App)):
+            if not any(a.type is not None and self._type_mentions_arena_data(a.type)
+                       for a in app.args):
+                continue
+            ab = app.func.binding if isinstance(app.func, Var) else None
+            if ab is None:
+                dbg("data passed through unknown call")
+                return False
+            if ab.kind == PRIM:
+                if ab.name not in read_only:
+                    dbg(f"data passed to primitive {ab.name}")
+                    return False
+            elif not (ab.is_function and ab.def_node is not None and ab.def_node.value
+                      is not None and isinstance(ab.def_node.value, Lam)
+                      and self.lambda_purity.get(id(ab.def_node.value), False)):
+                dbg(f"data passed to non-pure call {ab.name}")
+                return False
+            elif self._type_mentions_arena_data(ab.def_node.value.body.type):
+                dbg(f"data passed to data-returning call {ab.name}")
+                return False
+        dbg("candidate OK")
+        return True
+
+    # ------------------------------------------------------------------
+    # PR-17: reference-counted arena ownership
+    # ------------------------------------------------------------------
+    def _canon_adt(self, t) -> Optional[TAdt]:
+        """Return the schema ``TAdt`` behind a (possibly instantiated) type."""
+        t = prune(t)
+        if not isinstance(t, TAdt):
+            return None
+        return t._schema if t._schema is not None else t
+
+    def _arena_rc_type(self, t) -> Optional[TAdt]:
+        """The schema when *t* is an arena data type safe to reference count.
+
+        A type qualifies when every variant field is a scalar (Int/Bool/Float)
+        or another qualifying arena data type.  Types holding lists, functions,
+        strings, generic arguments or boxed values keep the old leak-only
+        behaviour: no generated destructor can free their rows safely because
+        the other field kinds are not reference counted here.
+        """
+        rec = self._canon_adt(t)
+        if rec is None or rec.layout != "arena":
+            return None
+        if not self._arena_rc_safe(rec):
+            return None
+        return rec
+
+    def _arena_rc_safe(self, rec: TAdt) -> bool:
+        # Optimistic cycle assumption: a recursive reference that is still
+        # being checked is assumed safe; its own variant loop decides.
+        if rec.name in self.arena_rc_safe:
+            return self.arena_rc_safe[rec.name]
+        if rec.name in self._arena_rc_inprogress:
+            return True
+        self._arena_rc_inprogress.add(rec.name)
+        ok = True
+        for _variant, _tag, fields in rec.variants:
+            for _fname, ftype in fields:
+                ft = prune(ftype)
+                if isinstance(ft, TCon) and ft.name in ("Int", "Bool", "Float"):
+                    continue
+                child = self._canon_adt(ft)
+                if (child is None or child.layout != "arena"
+                        or not self._arena_rc_safe(child)):
+                    ok = False
+                    break
+            if not ok:
+                break
+        self._arena_rc_inprogress.discard(rec.name)
+        self.arena_rc_safe[rec.name] = ok
+        return ok
+
+    def _direct_lam(self, node: Node) -> Optional[Lam]:
+        if isinstance(node, Var) and node.binding is not None:
+            b = node.binding
+            if b.is_function and b.lam is not None:
+                return b.lam
+        return None
+
+    def _ctor_app_rec(self, node: Node) -> Optional[TAdt]:
+        """If *node* calls a data-constructor function, its arena result type."""
+        if not isinstance(node, App):
+            return None
+        head, args = self.flatten_app(node)
+        if not (isinstance(head, Var) and head.binding is not None):
+            return None
+        template = self.ctor_calls.get(head.binding.uid)
+        if template is None or len(args) != len(template.args):
+            return None
+        return self._arena_rc_type(template.type)
+
+    def _nullary_ctor_rec(self, node: Node) -> Optional[TAdt]:
+        """If *node* is a nullary constructor value (`Leaf`), its arena type."""
+        if not (isinstance(node, Var) and node.binding is not None):
+            return None
+        b = node.binding
+        if b.kind != TOP_DEF or b.def_node is None:
+            return None
+        value = b.def_node.value
+        if isinstance(value, DataCtor) and not value.args:
+            return self._arena_rc_type(value.type)
+        return None
+
+    @staticmethod
+    def _lam_arity(lam: Lam) -> int:
+        return len(getattr(lam, "param_bindings", None) or getattr(lam, "params", ()))
+
+    def _is_owned_arena_expr(self, node: Optional[Node]) -> Optional[TAdt]:
+        """Does *node* definitely evaluate to a freshly owned data graph?
+
+        Only constructors and calls to functions with an owned-return summary
+        (plus if/block/match compositions of them) qualify.  A variable or a
+        field extraction is a borrow of someone else's reference and never
+        qualifies.  The caller drops these values at scope exit.
+        """
+        if node is None:
+            return None
+        rec = self._arena_rc_type(node.type) if node.type is not None else None
+        if rec is None:
+            return None
+        cached = self._owned_expr_memo.get(id(node), None)
+        if cached is not None:
+            return cached
+        result: Optional[TAdt] = None
+        if isinstance(node, DataCtor):
+            if node.data_name == rec.name:
+                result = rec
+        elif isinstance(node, Var):
+            # A nullary constructor is an immortal singleton; taking/dropping
+            # a reference to it is a no-op, so it can be treated as owned.
+            if self._nullary_ctor_rec(node) is not None:
+                result = rec
+        elif isinstance(node, If):
+            then_rec = self._is_owned_arena_expr(node.then)
+            else_rec = self._is_owned_arena_expr(node.else_)
+            if (then_rec is not None and else_rec is not None
+                    and then_rec.name == rec.name and else_rec.name == rec.name):
+                result = rec
+        elif isinstance(node, Block):
+            result = self._is_owned_arena_expr(node.body)
+        elif isinstance(node, Match):
+            arm_recs = [self._is_owned_arena_expr(arm) for _pat, arm in node.arms]
+            if arm_recs and all(r is not None and r.name == rec.name
+                                for r in arm_recs):
+                result = rec
+        elif isinstance(node, App):
+            # Literal constructor calls are compiled as DataCtor expressions
+            # by compile_app, so they own their fields like any other ctor.
+            if self._ctor_app_rec(node) is not None:
+                result = rec
+                self._owned_expr_memo[id(node)] = result
+                return result
+            head, args = self.flatten_app(node)
+            lam = self._direct_lam(head)
+            if (lam is not None and len(args) == self._lam_arity(lam)
+                    and self.owned_return_fns.get(id(lam), False)):
+                result = rec
+        self._owned_expr_memo[id(node)] = result
+        return result
+
+    def _tail_owned_expr(self, node: Node) -> bool:
+        """Does tail expression *node* definitely produce a fresh owned graph?"""
+        if isinstance(node, Block):
+            return self._tail_owned_expr(node.body)
+        if isinstance(node, If):
+            return (self._tail_owned_expr(node.then)
+                    and self._tail_owned_expr(node.else_))
+        if isinstance(node, DataCtor):
+            return self._arena_rc_type(node.type) is not None
+        if isinstance(node, Var):
+            return self._nullary_ctor_rec(node) is not None
+        if isinstance(node, Match):
+            return all(self._tail_owned_expr(arm)
+                       for _pat, arm in node.arms)
+        if isinstance(node, App):
+            if self._ctor_app_rec(node) is not None:
+                return True
+            head, args = self.flatten_app(node)
+            lam = self._direct_lam(head)
+            if lam is None or len(args) != self._lam_arity(lam):
+                return False
+            if not self.owned_return_fns.get(id(lam), False):
+                return False
+            # The callee summary only claims ownership when the callee's own
+            # result type is the same rc-safe arena type.
+            return self._arena_rc_type(lam.body.type) is not None
+        return False
+
+    def _compute_owned_return_fns(self, program: Node) -> None:
+        """Greatest-fixpoint summary: every returning path yields a fresh graph.
+
+        Starting from "all functions returning an rc-safe arena type are
+        owned" and falsifying those with a borrowed return path gives the
+        strongest sound summary: recursion through a tail call (for example an
+        accumulator loop that wraps its accumulator in a fresh constructor)
+        stays owned, while returning a parameter, a field, or the result of a
+        non-owning function is rejected.
+        """
+        lams = [n for n in walk(program) if isinstance(n, Lam)]
+        self.owned_return_fns = {id(lam): False for lam in lams}
+        candidates = [lam for lam in lams
+                      if self._arena_rc_type(lam.body.type) is not None]
+        for lam in candidates:
+            self.owned_return_fns[id(lam)] = True
+        changed = True
+        while changed:
+            changed = False
+            for lam in candidates:
+                if not self.owned_return_fns[id(lam)]:
+                    continue
+                if not self._tail_owned_expr(lam.body):
+                    self.owned_return_fns[id(lam)] = False
+                    changed = True
+
+    def _flat_call_root(self, node: Node, parent: Dict[int, Node]) -> Node:
+        """The outermost application of the flat call whose argument is *node*."""
+        par = parent.get(id(node))
+        if not (isinstance(par, App) and any(node is a for a in par.args)):
+            return node
+        cur: Node = par
+        nxt = parent.get(id(cur))
+        while isinstance(nxt, App) and nxt.func is cur:
+            cur = nxt
+            nxt = parent.get(id(cur))
+        return cur
+
+    def _arena_owned_binding_safe(self, lam: Lam, uid: int) -> bool:
+        """Can the local binding *uid* be dropped at the end of its scope?
+
+        The value is owned (its definition is a fresh graph), so every use is
+        a borrow of that reference.  Borrows are only safe while the owner is
+        alive: passing the value to a provably pure function that cannot return
+        arena data, or storing it into a constructor field (which retains it),
+        is fine; returning it, matching it, capturing it in a lambda, passing
+        it to unknown/impure/array-mutating calls or into a tail call (locals
+        are released before the tail call) is not.
+        """
+        body = lam.body
+        parent: Dict[int, Node] = {}
+        inside_lam: Dict[int, bool] = {}
+        stack: List[Tuple[Node, Optional[Node], bool]] = [(body, None, False)]
+        while stack:
+            cur, par, inside = stack.pop()
+            if isinstance(cur, Lam):
+                inside = True
+            parent[id(cur)] = par
+            inside_lam[id(cur)] = inside
+            for child in self._direct_children(cur):
+                stack.append((child, cur, inside))
+        tail_ids = {id(t) for t in self._tail_expressions(body)}
+        for n in walk(body):
+            if not (isinstance(n, Var) and n.binding is not None
+                    and n.binding.uid == uid):
+                continue
+            if inside_lam.get(id(n), True):
+                return False
+            par = parent.get(id(n))
+            if isinstance(par, DataCtor) and any(n is a for a in par.args):
+                # Constructors own their fields; compile_data_ctor retains a
+                # borrowed field so the new graph holds its own reference.
+                continue
+            if isinstance(par, App) and any(n is a for a in par.args):
+                root = self._flat_call_root(n, parent)
+                if (isinstance(root, App) and id(root) not in tail_ids
+                        and self._ctor_app_rec(root) is not None):
+                    # A constructor call is compiled as a DataCtor expression;
+                    # the store retains a borrowed field (see above).
+                    continue
+            if not (isinstance(par, App) and any(n is a for a in par.args)):
+                return False
+            root = self._flat_call_root(n, parent)
+            if not isinstance(root, App) or id(root) in tail_ids:
+                return False
+            head, args = self.flatten_app(root)
+            if not any(n is a for a in args):
+                return False
+            callee = self._direct_lam(head)
+            if callee is None or len(args) != self._lam_arity(callee):
+                return False
+            if not self.lambda_purity.get(id(callee), False):
+                return False
+            # A pure function that returns arena data or a function can hand
+            # the borrow to its caller; only scalar/enum results are safe.
+            if self._type_mentions_arena_data(callee.body.type):
+                return False
+        return True
+
+    def _compute_owned_arena_bindings(self, lam: Lam) -> Dict[int, TAdt]:
+        """Local bindings of *lam* that are freshly owned and safely droppable."""
+        candidates: Dict[int, TAdt] = {}
+
+        def visit(node: Node) -> None:
+            if isinstance(node, Lam):
+                return
+            if isinstance(node, Block):
+                for d in node.defs:
+                    if d.binding is None or d.is_function:
+                        continue
+                    rec = self._arena_rc_type(d.value.type)
+                    if rec is not None and self._is_owned_arena_expr(d.value) is not None:
+                        candidates[d.binding.uid] = rec
+                    visit(d.value)
+                visit(node.body)
+                return
+            for child in self._direct_children(node):
+                visit(child)
+
+        visit(lam.body)
+        owned: Dict[int, TAdt] = {}
+        for uid, rec in candidates.items():
+            if self._arena_owned_binding_safe(lam, uid):
+                owned[uid] = rec
+        return owned
+
+    def _prepare_arena_reclamation(self, program: Node) -> None:
+        self.arena_rc_safe = {}
+        self._arena_rc_inprogress = set()
+        self._owned_expr_memo = {}
+        for rec in self.adt_schemas.values():
+            if rec.layout == "arena":
+                self._arena_rc_safe(rec)
+        self._compute_owned_return_fns(program)
+
+    def _emit_cleanup_entry(self, entry) -> None:
+        if isinstance(entry, ArenaCleanup):
+            areg = self.new_reg()
+            self.emit_inst(
+                f"{areg} = load %AdtArena*, %AdtArena** {self.adt_arenas[entry.rec.name]}")
+            fn = self._ensure_arena_free_fn(entry.rec)
+            step = self.new_reg()
+            self.emit_inst(
+                f"{step} = bitcast void (%AdtArena*, i64)* {fn} to i8*")
+            self.emit_inst(
+                f"call void @lambda_arena_drop(%AdtArena* {areg}, i8* {step}, i64 {entry.reg})")
+            return
+        name, immortal = entry
+        if not immortal:
+            emit_release_ir(self.builder, name, self.atomic_rc)
+
+    def _ensure_arena_free_fn(self, rec: TAdt) -> str:
+        """Emit (once) the recursive destructor for an rc-safe arena type.
+
+        ``free_T(arena, id)`` drops one reference; when that was the last one it
+        reads the row, queues each arena-data field for teardown (so the C stack
+        does not grow with the data depth) and reclaims the row.
+        """
+        rec = rec._schema if rec._schema is not None else rec
+        cached = self.arena_free_fns.get(rec.name)
+        if cached is not None:
+            return cached
+        fn = "@lambda_adt_free_" + re.sub(r"[^A-Za-z0-9_]", "_", rec.name)
+        # Register before generating the body so recursive (and mutually
+        # recursive) types reference the same function name.
+        self.arena_free_fns[rec.name] = fn
+        b = IRBuilder()
+        b.raw(f"define internal void {fn}(%AdtArena* %arena, i64 %id) inlinehint {{")
+        b.label("entry")
+        dec = b.new_reg("rc")
+        b.emit(f"{dec} = call i64 @lambda_arena_dec(%AdtArena* %arena, i64 %id)")
+        last = b.new_reg("last")
+        b.emit(f"{last} = icmp ne i64 {dec}, 0")
+        free_bb = b.new_label("arena_free_node")
+        done_bb = b.new_label("arena_free_done")
+        b.emit(f"br i1 {last}, label %{free_bb}, label %{done_bb}")
+        b.label(free_bb)
+        tag = b.new_reg("tag")
+        b.emit(f"{tag} = call i64 @lambda_arena_tag(%AdtArena* %arena, i64 %id)")
+        default_bb = b.new_label("arena_free_bad")
+        reclaim_bb = b.new_label("arena_free_reclaim")
+        cases: List[Tuple[int, str]] = []
+        arms: List[Tuple[str, List[Tuple[int, str, str]]]] = []
+        for _variant, variant_tag, fields in rec.variants:
+            arena_fields: List[Tuple[int, str, str]] = []
+            for j, (_fname, ftype) in enumerate(fields):
+                child = self._canon_adt(ftype)
+                if child is not None and child.layout == "arena":
+                    arena_fields.append(
+                        (j, self._ensure_arena_free_fn(child),
+                         self.adt_arenas[child.name]))
+            if arena_fields:
+                arm_bb = b.new_label("arena_free_arm")
+                cases.append((variant_tag, arm_bb))
+                arms.append((arm_bb, arena_fields))
+            else:
+                cases.append((variant_tag, reclaim_bb))
+        case_text = " ".join(
+            f"i64 {tagv}, label %{bb}" for tagv, bb in cases)
+        b.emit(f"switch i64 {tag}, label %{default_bb} [ {case_text} ]")
+        for arm_bb, arena_fields in arms:
+            b.label(arm_bb)
+            for j, child_fn, child_arena_g in arena_fields:
+                child = b.new_reg("child")
+                b.emit(f"{child} = call i64 @lambda_arena_get(%AdtArena* %arena, i64 %id, i64 {j})")
+                step = b.new_reg("step")
+                b.emit(f"{step} = bitcast void (%AdtArena*, i64)* {child_fn} to i8*")
+                # A field of another data type lives in that type's arena; the
+                # worklist must be given the child's arena, not the parent's.
+                child_arena = b.new_reg("carena")
+                b.emit(f"{child_arena} = load %AdtArena*, %AdtArena** {child_arena_g}")
+                b.emit(f"call void @lambda_arena_enqueue_drop(%AdtArena* {child_arena}, i8* {step}, i64 {child})")
+            b.emit(f"br label %{reclaim_bb}")
+        b.label(default_bb)
+        b.emit("call void @lambda_bad_enum()")
+        b.emit("unreachable")
+        b.label(reclaim_bb)
+        b.emit(f"call void @lambda_arena_reclaim(%AdtArena* %arena, i64 %id)")
+        b.emit("ret void")
+        b.label(done_bb)
+        b.emit("ret void")
+        b.raw("}")
+        self.functions.append(b.render())
+        return fn
+
+    def _arena_words_load(self, data_name: str, dest: str) -> None:
+        if self.atomic_rc:
+            self.emit_inst(
+                f"{dest} = load atomic i64*, i64** {self.adt_words[data_name]} seq_cst, align 8")
+        else:
+            self.emit_inst(f"{dest} = load i64*, i64** {self.adt_words[data_name]}")
+
+    def _arena_words_store(self, data_name: str, value: str) -> None:
+        if self.atomic_rc:
+            self.emit_inst(
+                f"store atomic i64* {value}, i64** {self.adt_words[data_name]} seq_cst, align 8")
+        else:
+            self.emit_inst(f"store i64* {value}, i64** {self.adt_words[data_name]}")
+
+    def _emit_arena_scope_marks(self) -> Optional[dict]:
+        marks = {}
+        for name in sorted(self.adt_arenas):
+            areg = self.new_reg()
+            self.emit_inst(f"{areg} = load %AdtArena*, %AdtArena** {self.adt_arenas[name]}")
+            rows = self.new_reg()
+            self.emit_inst(f"{rows} = call i64 @lambda_arena_mark(%AdtArena* {areg})")
+            edges = self.new_reg()
+            self.emit_inst(f"{edges} = call i64 @lambda_arena_mark_edges(%AdtArena* {areg})")
+            marks[name] = (areg, rows, edges)
+        return marks
+
+    def _emit_arena_scope_reset(self) -> None:
+        marks = getattr(self, "current_arena_scope_marks", None)
+        if not marks:
+            return
+        for _name, (areg, rows, edges) in marks.items():
+            self.emit_inst(
+                f"call void @lambda_arena_reset(%AdtArena* {areg}, i64 {rows}, i64 {edges})")
+
     def _gen_function_body(self, info: FunctionInfo) -> None:
         if info.generated or info.generating:
             return
@@ -1120,6 +1943,26 @@ class Compiler:
             sig.append(f"{self.rep_type(rep)}{attr} %par{i}")
         self.builder.raw(f"define internal {ret_ty} {info.direct_name}({', '.join(sig)}) inlinehint {{")
         self.builder.label("entry")
+        previous_scope_marks = getattr(self, "current_arena_scope_marks", None)
+        # LAMBDA_NO_ARENA_SCOPE=1 is the "no arena reclamation" baseline used by
+        # the scope tests/benchmark: it disables both the LIFO reset and the
+        # refcount/destructor path, so a loop without an arena cap can grow.
+        scope_disabled = os.environ.get("LAMBDA_NO_ARENA_SCOPE") == "1"
+        reset_mode = (not scope_disabled) and self._arena_scope_candidate(info.lam)
+        # Per-type row reference counts and generated destructors are enabled in
+        # every typed function that has arena data.  Functions that also use the
+        # static LIFO reset keep it: the reset runs after the reference-counted
+        # drops (see emit_direct_call) and discards free-list entries it makes
+        # obsolete, so both mechanisms can coexist on the same arena.
+        self.arena_rc_active = (not self.arena_rc_disabled
+                                and not scope_disabled and not self.dynamic)
+        self.owned_arena_uids = (
+            self._compute_owned_arena_bindings(info.lam)
+            if self.arena_rc_active else {})
+        if reset_mode:
+            self.current_arena_scope_marks = self._emit_arena_scope_marks()
+        else:
+            self.current_arena_scope_marks = None
 
         # Flattened if-chains that end in a self tail call reuse these slots
         # instead of a fresh recursive frame (only plain word parameters; boxed
@@ -1165,6 +2008,7 @@ class Compiler:
                                    info.lam.loc)
             self.emit_return(body, info.ret_type)
 
+        self.current_arena_scope_marks = previous_scope_marks
         info.generating = False
         info.generated = True
         self.builder.raw("}")
@@ -1327,9 +2171,8 @@ class Compiler:
 
     def pop_scope(self) -> None:
         if not self.terminated:
-            for name, immortal in reversed(self.cleanup_stack[-1]):
-                if not immortal:
-                    emit_release_ir(self.builder, name, self.atomic_rc)
+            for entry in reversed(self.cleanup_stack[-1]):
+                self._emit_cleanup_entry(entry)
         self.cleanup_stack.pop()
         self.scope_stack.pop()
 
@@ -1342,9 +2185,8 @@ class Compiler:
 
     def emit_cleanup_all(self) -> None:
         for cleanup in self.cleanup_stack:
-            for name, immortal in reversed(cleanup):
-                if not immortal:
-                    emit_release_ir(self.builder, name, self.atomic_rc)
+            for entry in reversed(cleanup):
+                self._emit_cleanup_entry(entry)
 
     def emit_return(self, val: Optional[Val], type_hint) -> None:
         if self.ctx is None:
@@ -1494,9 +2336,98 @@ class Compiler:
             return Val(F64, float_const(v))
         return self.string_value(v)
 
+    def _emit_inline_arena_alloc(self, areg: str, data_name: str,
+                                 tag: int, raws: List[str]) -> str:
+        """Inline the common-case arena allocation fast path.
+
+        The bump is inlined only when the arena has room in its current
+        capacity, no row cap is configured, and the free list is empty.  Cap
+        enforcement, growth and free-list reuse stay in the runtime slow path.
+        The fresh row's reference count starts at one, matching the runtime
+        allocator; every generated destructor expects that invariant.
+        """
+        cap_slot = self.new_reg()
+        self.emit_inst(f"{cap_slot} = getelementptr %AdtArena, %AdtArena* {areg}, i32 0, i32 0")
+        cap = self.new_reg()
+        self.emit_inst(f"{cap} = load i64, i64* {cap_slot}")
+        count_slot = self.new_reg()
+        self.emit_inst(f"{count_slot} = getelementptr %AdtArena, %AdtArena* {areg}, i32 0, i32 1")
+        count = self.new_reg()
+        self.emit_inst(f"{count} = load i64, i64* {count_slot}")
+        limit = self.new_reg()
+        self.emit_inst(f"{limit} = load i64, i64* @lambda_arena_row_limit")
+        free_slot = self.new_reg()
+        self.emit_inst(f"{free_slot} = getelementptr %AdtArena, %AdtArena* {areg}, i32 0, i32 8")
+        free_head = self.new_reg()
+        self.emit_inst(f"{free_head} = load i64, i64* {free_slot}")
+        has_room = self.new_reg()
+        self.emit_inst(f"{has_room} = icmp slt i64 {count}, {cap}")
+        no_cap = self.new_reg()
+        self.emit_inst(f"{no_cap} = icmp eq i64 {limit}, 0")
+        under_limit = self.new_reg()
+        self.emit_inst(f"{under_limit} = icmp slt i64 {count}, {limit}")
+        cap_ok = self.new_reg()
+        self.emit_inst(f"{cap_ok} = or i1 {no_cap}, {under_limit}")
+        room = self.new_reg()
+        self.emit_inst(f"{room} = and i1 {has_room}, {cap_ok}")
+        free_empty = self.new_reg()
+        self.emit_inst(f"{free_empty} = icmp slt i64 {free_head}, 0")
+        fast_ok = self.new_reg()
+        self.emit_inst(f"{fast_ok} = and i1 {room}, {free_empty}")
+        fast_bb = self.new_label("arena_fast")
+        slow_bb = self.new_label("arena_slow")
+        merge_bb = self.new_label("arena_alloc")
+        self.emit_inst(f"br i1 {fast_ok}, label %{fast_bb}, label %{slow_bb}")
+        self.builder.label(fast_bb)
+        fast_id = count
+        next_count = self.new_reg()
+        self.emit_inst(f"{next_count} = add i64 {fast_id}, 1")
+        self.emit_inst(f"store i64 {next_count}, i64* {count_slot}")
+        rcs_slot = self.new_reg()
+        self.emit_inst(f"{rcs_slot} = getelementptr %AdtArena, %AdtArena* {areg}, i32 0, i32 7")
+        rcs = self.new_reg()
+        self.emit_inst(f"{rcs} = load i64*, i64** {rcs_slot}")
+        rc_slot = self.new_reg()
+        self.emit_inst(f"{rc_slot} = getelementptr i64, i64* {rcs}, i64 {fast_id}")
+        self.emit_inst(f"store i64 1, i64* {rc_slot}")
+        fast_wslot = self.new_reg()
+        self.emit_inst(f"{fast_wslot} = getelementptr %AdtArena, %AdtArena* {areg}, i32 0, i32 3")
+        fast_words = self.new_reg()
+        self.emit_inst(f"{fast_words} = load i64*, i64** {fast_wslot}")
+        self.emit_inst(f"br label %{merge_bb}")
+        self.builder.label(slow_bb)
+        slow_id = self.new_reg()
+        self.emit_inst(
+            f"{slow_id} = call i64 @lambda_arena_alloc(%AdtArena* {areg}, i64 {tag})")
+        slow_wslot = self.new_reg()
+        self.emit_inst(f"{slow_wslot} = getelementptr %AdtArena, %AdtArena* {areg}, i32 0, i32 3")
+        slow_words = self.new_reg()
+        self.emit_inst(f"{slow_words} = load i64*, i64** {slow_wslot}")
+        self._arena_words_store(data_name, slow_words)
+        self.emit_inst(f"br label %{merge_bb}")
+        self.builder.label(merge_bb)
+        self.terminated = False
+        idreg = self.new_reg()
+        self.emit_inst(
+            f"{idreg} = phi i64 [ {fast_id}, %{fast_bb} ], [ {slow_id}, %{slow_bb} ]")
+        words = self.new_reg()
+        self.emit_inst(
+            f"{words} = phi i64* [ {fast_words}, %{fast_bb} ], [ {slow_words}, %{slow_bb} ]")
+        width = self.adt_widths.get(data_name, 0) + 1
+        off = self.new_reg()
+        self.emit_inst(f"{off} = mul i64 {idreg}, {width}")
+        row = self.new_reg()
+        self.emit_inst(f"{row} = getelementptr i64, i64* {words}, i64 {off}")
+        self.emit_inst(f"store i64 {tag}, i64* {row}")
+        for j, raw in enumerate(raws):
+            slot = self.new_reg()
+            self.emit_inst(f"{slot} = getelementptr i64, i64* {row}, i64 {j + 1}")
+            self.emit_inst(f"store i64 {raw}, i64* {slot}")
+        return idreg
+
     def compile_data_ctor(self, node: DataCtor) -> Val:
         adt = self.adt_schemas.get(node.data_name)
-        if adt is not None and adt.layout == "arena":
+        if not self.dynamic and adt is not None and adt.layout == "arena":
             arena = self.adt_arenas.get(node.data_name)
             if arena is None:
                 raise CompileError(f"no arena for data {node.data_name}", node.loc)
@@ -1523,6 +2454,23 @@ class Compiler:
                 frep = rep_of(ftype)
                 v = self.coerce(v, frep, ftype)
                 if frep == I64:
+                    field_rec = (None if self.arena_rc_disabled
+                                 else self._arena_rc_type(ftype))
+                    if (field_rec is not None
+                            and self._is_owned_arena_expr(arg) is None):
+                        # A borrowed field: the constructor takes its own
+                        # reference.  A fresh ctor/call result is moved instead
+                        # and needs no retain.  Different arena data types have
+                        # different arenas (and row ids), so retain in the
+                        # child's arena, not the constructor's.
+                        if field_rec.name == node.data_name:
+                            retain_arena = areg
+                        else:
+                            retain_arena = self.new_reg()
+                            self.emit_inst(
+                                f"{retain_arena} = load %AdtArena*, %AdtArena** {self.adt_arenas[field_rec.name]}")
+                        self.emit_inst(
+                            f"call void @lambda_arena_retain(%AdtArena* {retain_arena}, i64 {v.name})")
                     raws.append(v.name)
                 elif frep == F64:
                     raw = self.new_reg()
@@ -1531,17 +2479,44 @@ class Compiler:
                 else:
                     raise CompileError(
                         "arena ADT field is not scalar/ADT", arg.loc)
-            if 0 < len(raws) <= 4:
-                fn = f"@lambda_arena_alloc{len(raws)}"
+            nfields = len(raws)
+            if self.atomic_rc:
+                # Shared arenas: allocate and fill under the per-arena lock so
+                # a concurrent grow cannot move the row between the two steps.
+                if 0 < nfields <= 4:
+                    fn = f"@lambda_arena_alloc{nfields}"
+                    args = ", ".join(["%AdtArena* " + areg, "i64 " + str(node.tag)]
+                                      + ["i64 " + r for r in raws])
+                    idreg = self.new_reg()
+                    self.emit_inst(f"{idreg} = call i64 {fn}({args})")
+                else:
+                    idreg = self.new_reg()
+                    self.emit_inst(
+                        f"{idreg} = call i64 @lambda_arena_alloc(%AdtArena* {areg}, i64 {node.tag})")
+                    for j, raw in enumerate(raws):
+                        self.emit_inst(
+                            f"call void @lambda_arena_set(%AdtArena* {areg}, i64 {idreg}, i64 {j}, i64 {raw})")
+                wslot = self.new_reg()
+                self.emit_inst(f"{wslot} = getelementptr %AdtArena, %AdtArena* {areg}, i32 0, i32 3")
+                words = self.new_reg()
+                self.emit_inst(f"{words} = load i64*, i64** {wslot}")
+                self._arena_words_store(node.data_name, words)
+                return Val(I64, idreg)
+            if nfields <= 4 and os.environ.get("LAMBDA_NO_INLINE_ARENA") != "1":
+                idreg = self._emit_inline_arena_alloc(
+                    areg, node.data_name, node.tag, raws)
+                return Val(I64, idreg)
+            if 0 < nfields <= 4:
+                fn = f"@lambda_arena_alloc{nfields}"
                 args = ", ".join(["%AdtArena* " + areg, "i64 " + str(node.tag)]
                                   + ["i64 " + r for r in raws])
                 idreg = self.new_reg()
                 self.emit_inst(f"{idreg} = call i64 {fn}({args})")
-                wp = self.new_reg()
                 wslot = self.new_reg()
                 self.emit_inst(f"{wslot} = getelementptr %AdtArena, %AdtArena* {areg}, i32 0, i32 3")
-                self.emit_inst(f"{wp} = load i64*, i64** {wslot}")
-                self.emit_inst(f"store i64* {wp}, i64** {self.adt_words[node.data_name]}")
+                words = self.new_reg()
+                self.emit_inst(f"{words} = load i64*, i64** {wslot}")
+                self._arena_words_store(node.data_name, words)
                 return Val(I64, idreg)
             idreg = self.new_reg()
             self.emit_inst(f"{idreg} = call i64 @lambda_arena_alloc(%AdtArena* {areg}, i64 {node.tag})")
@@ -1553,7 +2528,7 @@ class Compiler:
             self.emit_inst(f"{off} = mul i64 {idreg}, {self.adt_widths.get(node.data_name, 0) + 1}")
             row = self.new_reg()
             self.emit_inst(f"{row} = getelementptr i64, i64* {words_ptr}, i64 {off}")
-            self.emit_inst(f"store i64* {words_ptr}, i64** {self.adt_words[node.data_name]}")
+            self._arena_words_store(node.data_name, words_ptr)
             for j, raw in enumerate(raws):
                 slot = self.new_reg()
                 self.emit_inst(f"{slot} = getelementptr i64, i64* {row}, i64 {j + 1}")
@@ -1686,6 +2661,11 @@ class Compiler:
         captured.  For scalars it is just the value; the borrow marker mainly
         gives the type checker and the RC fast paths a precise lifetime.
         """
+        if self.dynamic:
+            # Borrows are advisory in the boxed backend; treat `&x` as a plain
+            # read so explicit-borrow test programs still compile with the
+            # --dynamic suite.
+            return self.compile_var(node.value)
         inner = node.value
         if not isinstance(inner, Var) or inner.binding is None:
             raise CompileError("'&' expects a variable name", node.loc)
@@ -2072,6 +3052,13 @@ class Compiler:
             self.scope_stack[-1][d.binding.uid] = Storage(rep, val.name)
             if rep == BOX and not val.immortal and val.owned:
                 self.cleanup_stack[-1].append((val.name, False))
+            elif (rep == I64 and d.binding is not None
+                  and d.binding.uid in self.owned_arena_uids):
+                # Freshly allocated, unescaped data graph: release the row
+                # references at scope exit (the generated destructor walks the
+                # graph iteratively).
+                self.cleanup_stack[-1].append(
+                    ArenaCleanup(val.name, self.owned_arena_uids[d.binding.uid]))
         result = self.compile(block.body, is_tail=is_tail)
         if not self.terminated:
             self.pop_scope()
@@ -2083,7 +3070,7 @@ class Compiler:
     def compile_match(self, node: Match, is_tail: bool) -> Optional[Val]:
         subject_type = prune(node.subject.type)
         if isinstance(subject_type, TAdt):
-            if subject_type.layout == "arena":
+            if not self.dynamic and subject_type.layout == "arena":
                 return self.compile_adt_arena_match(node, subject_type, is_tail)
             return self.compile_adt_match(node, subject_type, is_tail)
         if isinstance(subject_type, TSum):
@@ -2205,7 +3192,7 @@ class Compiler:
         areg = self.new_reg()  # retained for diagnostics only; rows use the cache
         self.emit_inst(f"{areg} = load %AdtArena*, %AdtArena** {arena}")
         words_ptr = self.new_reg()
-        self.emit_inst(f"{words_ptr} = load i64*, i64** {self.adt_words[rec.name]}")
+        self._arena_words_load(rec.name, words_ptr)
         subj_off = self.new_reg()
         self.emit_inst(f"{subj_off} = mul i64 {subject.name}, {self.adt_widths.get(rec.name, 0) + 1}")
         subject_row = self.new_reg()
@@ -2369,9 +3356,15 @@ class Compiler:
             bindings = node.arm_bindings[idx] if idx < len(node.arm_bindings) else []
             for j, bnd in enumerate(bindings):
                 ftype = fields[j][1]
-                frep = rep_of(ftype)
                 raw = self.new_reg()
                 self.emit_inst(f"{raw} = call %Value* @lambda_adt_field(%Value* {copy}, i64 {j})")
+                if self.dynamic:
+                    # The boxed backend keeps every field boxed, including
+                    # scalar data fields; only the typed arena path unboxes.
+                    self.scope_stack[-1][bnd.uid] = Storage(BOX, raw)
+                    self.cleanup_stack[-1].append((raw, False))
+                    continue
+                frep = rep_of(ftype)
                 val = self.coerce(Val(BOX, raw, owned=True), frep, ftype)
                 self.scope_stack[-1][bnd.uid] = Storage(frep, val.name)
                 if frep == BOX:
@@ -2391,9 +3384,8 @@ class Compiler:
                     # the binding's own reference can be released here even
                     # when the arm returns that field.  A tail return bypasses
                     # pop_scope's cleanup, hence the explicit loop.
-                    for nm, immortal in reversed(self.cleanup_stack[-1]):
-                        if not immortal:
-                            emit_release_ir(self.builder, nm, self.atomic_rc)
+                    for entry in reversed(self.cleanup_stack[-1]):
+                        self._emit_cleanup_entry(entry)
                     self.cleanup_stack[-1].clear()
                     self.emit_return(value, arm.type)
                 self.pop_scope()
@@ -2690,8 +3682,9 @@ class Compiler:
                         elif val.rep == I64:
                             self.emit_inst(f"store i64 {val.name}, i64* {pval.name}")
                     # A loop edge leaves the frame like a tail call does:
-                    # release the callee's owned locals first.
+                    # release the callee's owned locals first, then truncate.
                     self.emit_cleanup_all()
+                    self._emit_arena_scope_reset()
                     self.emit_inst(f"br label %{body_label}")
                     self.terminated = True
                 else:
@@ -2716,6 +3709,7 @@ class Compiler:
                     elif val.rep == I64:
                         self.emit_inst(f"store i64 {val.name}, i64* {pval.name}")
                 self.emit_cleanup_all()
+                self._emit_arena_scope_reset()
                 self.emit_inst(f"br label %{body_label}")
                 self.terminated = True
             else:
@@ -2846,6 +3840,17 @@ class Compiler:
                 return self.compile_inline_call(actual, args, node)
             if b.kind == PRIM:
                 return self.compile_prim_app(b, args, node, is_tail)
+            template = self.ctor_calls.get(b.uid)
+            if (template is not None and not self.dynamic
+                    and len(args) == len(template.args)):
+                # A data-constructor call is a DataCtor expression.  Compiling
+                # it directly gives the constructor-expression ownership rules
+                # (move a fresh field result, retain a borrowed one) instead of
+                # the ordinary function-parameter borrowing convention.
+                synthetic = DataCtor(template.data_name, template.variant,
+                                     template.tag, args, node.loc)
+                synthetic.type = node.type
+                return self.compile_data_ctor(synthetic)
             if b.is_function and b.lam is not None:
                 self.check_pure_arguments(b.lam, args, node.loc)
                 if b.name == "v2-map" and self.can_inline_v2_map(b.lam, args):
@@ -2925,7 +3930,8 @@ class Compiler:
         if not self.higher_order_inline_safe(lam):
             return False
         has_function = False
-        for arg, ptype in zip(args, info.param_types):
+        source_types = getattr(lam, "param_types", None) or info.param_types
+        for arg, ptype in zip(args, source_types):
             pt = prune(ptype)
             if isinstance(pt, TFun):
                 has_function = True
@@ -2964,8 +3970,9 @@ class Compiler:
         boxed_args: List[Val] = []
         self.push_scope()
         try:
+            source_types = getattr(lam, "param_types", None) or info.param_types
             for arg, param, ptype, rep in zip(args, info.params,
-                                              info.param_types, info.param_reps):
+                                              source_types, info.param_reps):
                 pt = prune(ptype)
                 if isinstance(pt, TFun):
                     actual = self.inline_lambda_arg(arg)
@@ -3041,8 +4048,8 @@ class Compiler:
                 node.loc)
         self.moved_uids.add(b.uid)
         for cleanup in self.cleanup_stack:
-            cleanup[:] = [(name, immortal) for name, immortal in cleanup
-                          if name != st.name]
+            cleanup[:] = [e for e in cleanup
+                          if not (isinstance(e, tuple) and e[0] == st.name)]
         return Val(BOX, st.name, owned=True)
 
     def emit_direct_call(self, info: FunctionInfo, args: List[Node],
@@ -3110,7 +4117,11 @@ class Compiler:
 
         if (is_tail and self.use_musttail and not borrow_temps
                 and info.ret_rep == self.ctx.ret_rep):
+            # Release reference-counted locals first, then truncate the arena to
+            # the entry mark.  The reset discards free-list entries at or above
+            # the mark, so it cannot hand out rows the reset declared dead.
             self.emit_cleanup_all()
+            self._emit_arena_scope_reset()
             # LLVM's ``musttail`` requires matching argument counts, which our
             # explicit-capture ABI does not always have (e.g. a closure calling
             # a neighbouring loop with more captures).  ``tail`` is still
@@ -3395,6 +4406,8 @@ class Compiler:
 
     def _move_tail_capture(self, b: Binding) -> Optional[Val]:
         """Transfer a boxed capture into a tail call instead of retaining it."""
+        if self.dynamic:
+            return None
         st = self.find_storage(b.uid)
         if st is None or st.rep != BOX or st.is_global:
             return None
@@ -3404,8 +4417,8 @@ class Compiler:
             return None
         self.moved_uids.add(b.uid)
         for cleanup in self.cleanup_stack:
-            cleanup[:] = [(name, immortal) for name, immortal in cleanup
-                          if name != st.name]
+            cleanup[:] = [e for e in cleanup
+                          if not (isinstance(e, tuple) and e[0] == st.name)]
         return Val(BOX, st.name, owned=True)
 
     def _borrow_value_for_call(self, node: Node) -> Optional[Val]:
@@ -3487,8 +4500,8 @@ class Compiler:
                 node.loc)
         self.moved_uids.add(b.uid)
         for cleanup in self.cleanup_stack:
-            cleanup[:] = [(name, immortal) for name, immortal in cleanup
-                          if name != st.name]
+            cleanup[:] = [e for e in cleanup
+                          if not (isinstance(e, tuple) and e[0] == st.name)]
         return Val(BOX, st.name, owned=True)
 
     def _array_bounds(self, arr: Val, idx: Val) -> None:
@@ -3955,6 +4968,26 @@ class Compiler:
             self.emit_inst(f"{res} = call %Value* @lambda_op_read_float(%Value* {a.name})")
             return self.coerce(Val(BOX, res, owned=True), F64, node.type)
         if op in ("print", "println"):
+            arg_type = prune(args[0].type) if args[0].type is not None else None
+            if isinstance(arg_type, TAdt) and self.dynamic:
+                raw = self.compile(args[0], is_tail=False)
+                if raw is None:
+                    return None
+                raw = self.coerce(raw, BOX, args[0].type)
+                printer = self._ensure_boxed_adt_printer(arg_type)
+                if printer is not None:
+                    self.emit_inst(f"call void {printer}(%Value* {raw.name})")
+                    return raw
+            if (not self.dynamic and isinstance(arg_type, TAdt)
+                    and arg_type.layout == "arena"):
+                raw = self.compile(args[0], is_tail=False)
+                if raw is None:
+                    return None
+                raw = self.coerce(raw, I64, args[0].type)
+                printer = self._ensure_adt_printer(arg_type)
+                if printer is not None:
+                    self.emit_inst(f"call void {printer}(i64 {raw.name})")
+                    return raw
             a = self.compile(args[0], is_tail=False)
             if a is None:
                 return None
@@ -4383,6 +5416,17 @@ class Compiler:
     def emit_boxed_primitive(self, op: str, args: List[Node], node: App) -> Optional[Val]:
         if op == "nil":
             return self.nil_value()
+        if op in ("print", "println"):
+            arg_type = prune(args[0].type) if args else None
+            if isinstance(arg_type, TAdt):
+                raw = self.compile(args[0], is_tail=False)
+                if raw is None:
+                    return None
+                raw = self.coerce(raw, BOX, args[0].type)
+                printer = self._ensure_boxed_adt_printer(arg_type)
+                if printer is not None:
+                    self.emit_inst(f"call void {printer}(%Value* {raw.name})")
+                    return raw
         vals: List[Val] = []
         for a in args:
             v = self.compile(a, is_tail=False)
@@ -4419,6 +5463,137 @@ class Compiler:
     # ------------------------------------------------------------------
     # program entry point
     # ------------------------------------------------------------------
+    def _ensure_adt_printer(self, rec: TAdt) -> Optional[str]:
+        """Emit a constructor/field printer for an arena-assigned data type."""
+        if self.dynamic or rec.layout != "arena":
+            return None
+        if getattr(self, "legacy_product_names", set()) and rec.name in self.legacy_product_names:
+            return None
+        if rec._schema is not None:
+            rec = rec._schema
+        arena = self.adt_arenas.get(rec.name)
+        words_g = self.adt_words.get(rec.name)
+        if arena is None or words_g is None:
+            return None
+        key = rec.name
+        cached = self.adt_printers.get(key)
+        if cached is not None:
+            return cached
+        fn = "@print_adt_" + re.sub(r"[^A-Za-z0-9_]", "_", rec.name)
+        self.adt_printers[key] = fn
+        b = IRBuilder()
+        b.raw(f"define internal void {fn}(i64 %id) {{")
+        b.label("entry")
+        areg = b.new_reg()
+        b.emit(f"{areg} = load %AdtArena*, %AdtArena** {arena}")
+        wp = b.new_reg()
+        if self.atomic_rc:
+            b.emit(f"{wp} = load atomic i64*, i64** {words_g} seq_cst, align 8")
+        else:
+            b.emit(f"{wp} = load i64*, i64** {words_g}")
+        off = b.new_reg()
+        b.emit(f"{off} = mul i64 %id, {self.adt_widths.get(rec.name, 0) + 1}")
+        row = b.new_reg()
+        b.emit(f"{row} = getelementptr i64, i64* {wp}, i64 {off}")
+        tag = b.new_reg()
+        b.emit(f"{tag} = load i64, i64* {row}")
+        default_bb = b.new_label("print_default")
+        labels = []
+        for variant, arm_tag, _fields in rec.variants:
+            labels.append((variant, arm_tag, self.new_label("print_arm")))
+        cases = " ".join(f"i64 {tagv}, label %{bb}"
+                         for _v, tagv, bb in labels)
+        b.emit(f"switch i64 {tag}, label %{default_bb} [ {cases} ]")
+        for variant, _tagv, bb in labels:
+            b.label(bb)
+            name_val = self.string_value(variant)
+            b.emit(f"call void @lambda_print_ln(%Value* {name_val.name})")
+            info = rec.variant(variant)
+            fields = info[1] if info is not None else ()
+            for j, (_fname, ftype) in enumerate(fields):
+                slot = b.new_reg()
+                b.emit(f"{slot} = getelementptr i64, i64* {row}, i64 {j + 1}")
+                raw = b.new_reg()
+                b.emit(f"{raw} = load i64, i64* {slot}")
+                ft = prune(ftype)
+                if isinstance(ft, TCon) and ft.name in ("Int", "Bool"):
+                    b.emit(f"call void @lambda_print_i64(i64 {raw})")
+                elif isinstance(ft, TCon) and ft.name == "Float":
+                    dbl = b.new_reg()
+                    b.emit(f"{dbl} = bitcast i64 {raw} to double")
+                    b.emit(f"call void @lambda_print_float(double {dbl})")
+                elif isinstance(ft, TAdt) and ft.layout == "arena":
+                    nested = self._ensure_adt_printer(ft)
+                    if nested is not None:
+                        b.emit(f"call void {nested}(i64 {raw})")
+                else:
+                    placeholder = self.string_value("<field>")
+                    b.emit(f"call void @lambda_print_ln(%Value* {placeholder.name})")
+            b.emit("ret void")
+        b.label(default_bb)
+        b.emit("call void @lambda_bad_enum()")
+        b.emit("unreachable")
+        b.raw("}")
+        self.functions.append(b.render())
+        return fn
+
+    def _ensure_boxed_adt_printer(self, rec: TAdt) -> Optional[str]:
+        """Emit a constructor/field printer for the boxed data representation."""
+        if rec._schema is not None:
+            rec = rec._schema
+        if getattr(self, "legacy_product_names", set()) and rec.name in self.legacy_product_names:
+            return None
+        key = "boxed:" + rec.name
+        cached = self.adt_printers.get(key)
+        if cached is not None:
+            return cached
+        fn = "@print_adt_boxed_" + re.sub(r"[^A-Za-z0-9_]", "_", rec.name)
+        self.adt_printers[key] = fn
+        b = IRBuilder()
+        b.raw(f"define internal void {fn}(%Value* %v) {{")
+        b.label("entry")
+        tag = b.new_reg()
+        b.emit(f"{tag} = call i64 @lambda_adt_tag(%Value* %v)")
+        default_bb = b.new_label("print_boxed_default")
+        labels = []
+        for variant, arm_tag, _fields in rec.variants:
+            labels.append((variant, arm_tag, self.new_label("print_boxed_arm")))
+        cases = " ".join(f"i64 {tagv}, label %{bb}"
+                         for _v, tagv, bb in labels)
+        b.emit(f"switch i64 {tag}, label %{default_bb} [ {cases} ]")
+        for variant, _tagv, bb in labels:
+            b.label(bb)
+            name_val = self.string_value(variant)
+            b.emit(f"call void @lambda_print_ln(%Value* {name_val.name})")
+            info = rec.variant(variant)
+            fields = info[1] if info is not None else ()
+            for j, (_fname, ftype) in enumerate(fields):
+                field = b.new_reg()
+                b.emit(f"{field} = call %Value* @lambda_adt_field(%Value* %v, i64 {j})")
+                ft = prune(ftype)
+                if isinstance(ft, TCon) and ft.name in ("Int", "Bool"):
+                    val = b.new_reg()
+                    b.emit(f"{val} = call i64 @lambda_get_int(%Value* {field})")
+                    b.emit(f"call void @lambda_print_i64(i64 {val})")
+                elif isinstance(ft, TCon) and ft.name == "Float":
+                    val = b.new_reg()
+                    b.emit(f"{val} = call double @lambda_get_float(%Value* {field})")
+                    b.emit(f"call void @lambda_print_float(double {val})")
+                elif isinstance(ft, TAdt):
+                    nested = self._ensure_boxed_adt_printer(ft)
+                    if nested is not None:
+                        b.emit(f"call void {nested}(%Value* {field})")
+                else:
+                    b.emit(f"call void @lambda_print_ln(%Value* {field})")
+                b.emit(f"call void @lambda_release(%Value* {field})")
+            b.emit("ret void")
+        b.label(default_bb)
+        b.emit("call void @lambda_bad_enum()")
+        b.emit("unreachable")
+        b.raw("}")
+        self.functions.append(b.render())
+        return fn
+
     def _gen_main(self, program: Block) -> None:
         self.builder = IRBuilder()
         from typecheck import TINT as _TINT
@@ -4435,6 +5610,12 @@ class Compiler:
         self.terminated = False
         self.moved_uids = set()
         self.moves_allowed = True
+        # Arena RC ownership is a per-function property.  main's top-level
+        # bindings are globals with program lifetime, so nothing there is
+        # dropped; nested blocks in main keep the old leak-only behaviour.
+        self.arena_rc_active = False
+        self.owned_arena_uids = {}
+        self.current_arena_scope_marks = None
         self.array_meta = {}
         self.builder.raw("define i32 @main(i32 %argc, i8** %argv) {")
         self.builder.label("entry")
@@ -4455,7 +5636,7 @@ class Compiler:
             wslot = self.new_reg()
             self.emit_inst(f"{wslot} = getelementptr %AdtArena, %AdtArena* {reg}, i32 0, i32 3")
             self.emit_inst(f"{wp} = load i64*, i64** {wslot}")
-            self.emit_inst(f"store i64* {wp}, i64** {self.adt_words[name]}")
+            self._arena_words_store(name, wp)
         if self.allow_data:
             self.emit_inst("call void @lambda_enable_binary_stdout()")
 
@@ -4501,6 +5682,17 @@ class Compiler:
             else:
                 val = self.ensure_owned(val)
                 self.emit_inst(f"store %Value* {val.name}, %Value** {gname}")
+            if (rep == I64 and isinstance(d.value, DataCtor)
+                    and not d.value.args
+                    and self._arena_rc_type(d.value.type) is not None):
+                # Nullary constructors are shared singletons: mark the row
+                # immortal so retain/release never recycle program-lifetime
+                # data that other values keep referencing.
+                areg = self.new_reg()
+                self.emit_inst(
+                    f"{areg} = load %AdtArena*, %AdtArena** {self.adt_arenas[d.value.data_name]}")
+                self.emit_inst(
+                    f"call void @lambda_arena_make_immortal(%AdtArena* {areg}, i64 {val.name})")
 
         result = self.compile(program.body, is_tail=False)
         if result is None:
@@ -4508,8 +5700,17 @@ class Compiler:
         rep = self.node_rep(program.body)
         result = self.coerce(result, rep, program.body.type)
         body_type = prune(program.body.type)
+        body_is_print = False
+        body_head = program.body
+        if isinstance(body_head, App) and isinstance(body_head.func, Var):
+            hb = body_head.func.binding
+            if hb is not None and hb.kind == PRIM:
+                body_is_print = OP_CANON.get(hb.name) in ("print", "println")
         is_gui = isinstance(body_type, TAdt) and body_type.name in ("GUI", "Screen")
-        if is_gui:
+        if body_is_print:
+            if rep == BOX:
+                self.release(result)
+        elif is_gui:
             result = self.coerce(result, BOX, program.body.type)
             self.emit_inst(
                 f"call void @lambda_gui_show(%Value* {result.name})")
@@ -4521,7 +5722,14 @@ class Compiler:
             if rep == BOX:
                 self.release(result)
         elif rep == I64:
-            if not self.dynamic and is_bool_type(program.body.type):
+            if (not self.dynamic and isinstance(body_type, TAdt)
+                    and body_type.layout == "arena"):
+                printer = self._ensure_adt_printer(body_type)
+                if printer is not None:
+                    self.emit_inst(f"call void {printer}(i64 {result.name})")
+                else:
+                    self.emit_inst(f"call void @lambda_print_i64(i64 {result.name})")
+            elif not self.dynamic and is_bool_type(program.body.type):
                 self.emit_inst(f"call void @lambda_print_bool(i64 {result.name})")
             else:
                 self.emit_inst(f"call void @lambda_print_i64(i64 {result.name})")
@@ -4536,8 +5744,17 @@ class Compiler:
                 f"name and pass it to a function, or project its fields",
                 program.body.loc)
         else:
-            self.emit_inst(f"call void @lambda_print_ln(%Value* {result.name})")
-            self.release(result)
+            if self.dynamic and isinstance(body_type, TAdt):
+                printer = self._ensure_boxed_adt_printer(body_type)
+                if printer is not None:
+                    self.emit_inst(f"call void {printer}(%Value* {result.name})")
+                    self.release(result)
+                else:
+                    self.emit_inst(f"call void @lambda_print_ln(%Value* {result.name})")
+                    self.release(result)
+            else:
+                self.emit_inst(f"call void @lambda_print_ln(%Value* {result.name})")
+                self.release(result)
 
         # Release program-lifetime globals.
         for d in self.top_defs:

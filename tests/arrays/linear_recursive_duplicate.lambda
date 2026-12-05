@@ -1,0 +1,3 @@
+h → (λx y. (arrayi-get (arrayi-set y 0 (arrayi-get (arrayi-set x 0 1) 0)) 1))
+rec → (λa n. (if (== n 0) then 0 else (h a a)))
+(rec (arrayi 2 0) 0)

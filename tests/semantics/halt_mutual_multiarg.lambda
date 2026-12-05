@@ -1,0 +1,4 @@
+﻿data Tree = Leaf | Node (v: Int, left: Tree, right: Tree)
+left → (λt: Tree u: Tree. match t Leaf → 0 | Node v l r → (right l u))
+right → (λt: Tree u: Tree. match t Leaf → 0 | Node v l r → (left r u))
+(left (Node 1 Leaf Leaf) Leaf)

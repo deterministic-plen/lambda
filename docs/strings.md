@@ -141,3 +141,55 @@ O(string-length) respectively.  A scanner that checks
 `str-codepoint-length` on every character is accidentally quadratic; a
 4.2k-line ASCII file went from about 568 ms to 11 ms when switching to the
 byte APIs in a local benchmark.
+
+
+## Indexing complexity and the lazy codepoint index
+
+`str-byte-at` remains O(1).  Character indexing (`s[i]`,
+`str-codepoint-at`) now builds a codepoint-offset index lazily on the first
+character access.  Building scans the string once (O(n)); every later
+`s[i]`/`str-codepoint-length` is O(1).  An FSM loop that performs a length
+check or indexed read at each step is therefore linear overall instead of
+O(n²).
+
+Heap strings carry the index in an extended `StringValue` allocation and free
+it when the string is released.  Immortal string literals, which are emitted as
+static `%Value` globals, use a small process-lifetime side cache.  This keeps
+ordinary `Value` memory unchanged for non-strings; a heap string pays one
+pointer slot, and the index itself is only allocated when character indexing is
+used.
+
+The design is deliberately lazier than a width-class representation: converting
+a string is not needed, and `str-byte-at`/`str-utf8-at` retain their existing
+O(1) behavior.  The first character access on a very large string still pays
+its one-time O(n) scan.
+
+
+## Boundary-aware character matching
+
+A match whose subject is a direct character index must handle end-of-input
+explicitly:
+
+```lambda
+match s[i]
+  '+' → ...
+  '-' → ...
+  EOF → ...        # only possible at/after the end of the string
+  _ → ...          # other characters
+```
+
+Rules:
+
+- The subject must be a direct `name[index]` expression.
+- An `EOF` arm is required; omitting it is a syntax error.
+- A `_` arm is required for characters not listed.
+- Character arms are ordinary character literals (Int codepoint values).
+- `EOF` is checked before the character arms; it corresponds to the existing
+  out-of-range `-1` result.
+- No new primitive is involved: the parser lowers the form to an ordinary
+  `if` chain over the existing `str-char-at` result.  Low-level code can still
+  use `str-char-at`/`str-codepoint-at` and the sentinel directly.
+
+This is the ergonomic boundary form intended for lexers and for bootstrapping
+the compiler; it makes the `EOF` arm impossible to omit when matching a
+character index.

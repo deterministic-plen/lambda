@@ -1,0 +1,2 @@
+﻿include "read-result.lambda"
+[(file-exists? "README.md"), (file-exists? "no-such-lambda-file")]

@@ -439,7 +439,7 @@ class Parser:
                             start)
         # The constructor keeps the type's name: `(Token kind value)`.
         decl = DataDecl(type_name, [], [DataVariant(type_name, fields, start)],
-                        start)
+                        start, origin="type")
         self.data_decls.append(decl)
         args = [Var(f.name, f.loc) for f in fields]
         ctor = Lam([f.name for f in fields],
@@ -694,14 +694,15 @@ class Parser:
             borrows.append(borrowed)
             if self.check("punct", ":"):
                 self.pop()
-                ann = self.parse_type_annotation()
+                ann = self.parse_type_annotation(allow_arrow=False)
                 if ann == "pure":
                     annotations.append(None)
                     pure_flags.append(True)
                     linear_flags.append(False)
-                elif ann == "linear":
-                    # Explicit linearity: never infer a borrow for this
-                    # parameter; the callee consumes it.
+                elif ann in ("linear", "own"):
+                    # Explicit linearity/ownership: never infer a borrow for
+                    # this parameter; the callee consumes it.  `own` is the
+                    # move-annotation spelling from the ownership design.
                     annotations.append(None)
                     pure_flags.append(False)
                     linear_flags.append(True)
@@ -739,14 +740,18 @@ class Parser:
         lam.is_parallel = parallel
         return lam
 
-    def parse_type_annotation(self) -> str:
+    def parse_type_annotation(self, allow_arrow: bool = True) -> str:
         tok = self.peek()
-        if tok.kind == "punct" and tok.value == "[":
+        if tok.kind == "punct" and tok.value == "(":
+            self.pop()
+            name = self.parse_type_annotation()
+            self.expect("punct", ")", "')'")
+        elif tok.kind == "punct" and tok.value == "[":
             self.pop()
             inner = self.parse_type_annotation()
             self.expect("punct", "]", "']'")
-            return f"[{inner}]"
-        if tok.kind == "ident":
+            name = f"[{inner}]"
+        elif tok.kind == "ident":
             self.pop()
             name = tok.value
             # The lexer keeps an opening angle/name together (`Pair<A`) and
@@ -760,10 +765,15 @@ class Parser:
                     name += "," + part.value
                     if part.value.endswith(">"):
                         break
-            return name
-        raise SyntaxErr(
-            "expected a type name or [T], "
-            f"got '{tok.value}'", tok.loc)
+        else:
+            raise SyntaxErr(
+                "expected a type name or [T], "
+                f"got '{tok.value}'", tok.loc)
+        if allow_arrow and self.check("arrow"):
+            self.pop()
+            right = self.parse_type_annotation()
+            return f"{name} -> {right}"
+        return name
 
     def parse_if(self) -> If:
         start = self.pop().loc  # if
@@ -836,6 +846,64 @@ class Parser:
                 continue
             break
         self.pop_context()
+
+        # Boundary-aware character match: ``match s[i] '+' -> ... | EOF -> ...
+        # | _ -> ...``.  The index expression stays the existing Int codepoint
+        # accessor (no new primitive); the EOF test is an explicit guard and a
+        # default arm is required for unlisted characters.  This makes the
+        # out-of-range sentinel impossible to fall through silently.
+        index_subject = (isinstance(subject, App)
+                         and isinstance(subject.func, Var)
+                         and subject.func.name == "str-char-at")
+        has_eof = any(pat == "EOF" for pat, _arm in arms)
+        if index_subject or has_eof:
+            if not index_subject:
+                raise SyntaxErr(
+                    "`EOF` is only valid in a match directly over `s[i]`", start)
+            eof_arm = None
+            default_arm = None
+            pairs = []
+            for lit, (pat, arm) in zip(literals, arms):
+                if pat == "_":
+                    if default_arm is not None:
+                        raise SyntaxErr("match has more than one default arm",
+                                        arm.loc)
+                    default_arm = arm
+                elif pat == "EOF":
+                    if eof_arm is not None:
+                        raise SyntaxErr("match has more than one EOF arm",
+                                        arm.loc)
+                    eof_arm = arm
+                elif (lit is not None and isinstance(lit.value, int)
+                      and not isinstance(lit.value, bool)):
+                    if lit.value < 0:
+                        raise SyntaxErr(
+                            "character codes in a boundary match must be non-negative",
+                            lit.loc)
+                    pairs.append((lit, arm))
+                else:
+                    raise SyntaxErr(
+                        "a character-boundary match accepts character literals, EOF and _",
+                        arm.loc)
+            if eof_arm is None:
+                raise SyntaxErr(
+                    "a match over s[i] must handle end-of-string explicitly; "
+                    "add `EOF -> ...`", start)
+            if default_arm is None:
+                raise SyntaxErr(
+                    "a character-boundary match needs a default `_` arm for "
+                    "unlisted characters", start)
+            self.match_counter += 1
+            subject_name = f"__match_subject_{self.match_counter}"
+            chain: Node = default_arm
+            for lit, arm in reversed(pairs):
+                cond = App(Var("==", lit.loc), [Var(subject_name, subject.loc),
+                                                lit], lit.loc)
+                chain = If(cond, arm, chain, lit.loc)
+            eof_cond = App(Var("<", subject.loc), [Var(subject_name, subject.loc),
+                                                   Lit(0, subject.loc)], subject.loc)
+            chain = If(eof_cond, eof_arm, chain, subject.loc)
+            return Block([Def(subject_name, subject, subject.loc)], chain, start)
 
         # Literal matches (Int/String/Bool/Float) are lowered to an equality
         # chain over one bound subject.  This keeps code generation identical

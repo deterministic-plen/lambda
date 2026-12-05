@@ -1,0 +1,6 @@
+go → (λa n.
+  if (== n 0)
+  then a
+  else (go (arrayi-set a 0 n) (- n 1)))
+f → (λn. (arrayi-get (go (arrayi 2 0) n) 0))
+(f 3)

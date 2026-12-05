@@ -1,0 +1,4 @@
+﻿data Box<X> = Box (value: X)
+data Maybe<X> = None | Just (value: X)
+mixed → (λx. (match x with Box v → v | Just y → y))
+(mixed (Box 3))

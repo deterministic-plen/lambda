@@ -1,0 +1,5 @@
+local_sum → (λa i n.
+  if (>= i n)
+  then 0
+  else (+ (arrayi-get a i) (local_sum a (+ i 1) n)))
+(local_sum (arrayi 4 2) 0 4)

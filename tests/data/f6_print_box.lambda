@@ -1,0 +1,2 @@
+﻿data Box = Box (v: Int)
+(Box 3)

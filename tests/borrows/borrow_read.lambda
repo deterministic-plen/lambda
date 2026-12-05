@@ -1,4 +1,4 @@
-﻿sum → (λ&a: ArrayI.
+﻿local_sum → (λ&a: ArrayI.
   go → (λ i acc &a2: ArrayI.
     if (>= i (arrayi-length a2))
     then acc
@@ -9,4 +9,4 @@ a0 → (arrayi 3 0)
 a1 → (arrayi-set a0 0 1)
 a2 → (arrayi-set a1 1 2)
 a3 → (arrayi-set a2 2 3)
-(sum a3)
+(local_sum a3)

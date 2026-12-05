@@ -7,3 +7,6 @@ cases:
   stdout: '[0, 1, 4, 5, 0]
 
     '
+
+- name: oversize
+  runtime_fail: 'GUI: width and height must be at most 16384'

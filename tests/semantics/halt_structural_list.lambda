@@ -1,0 +1,3 @@
+﻿data List<X> = Nil | Cons (head: X, tail: List<X>)
+len → (λxs: List<Int>. match xs Nil → 0 | Cons h t → (+ 1 (len t)))
+(len (Cons 1 (Cons 2 Nil)))

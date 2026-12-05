@@ -129,3 +129,69 @@ cases:
   stdout: '2
 
     '
+
+- name: linear_user_consume_reuse
+  compile_fail: consumed by a destructive array update
+- name: linear_duplicate_consume
+  compile_fail: consumed more than once
+- name: linear_alias_rejected
+  compile_fail: aliases a mutable array
+- name: linear_inplace_chain
+  stdout: '1
+
+    '
+
+- name: linear_closure_capture
+  compile_fail: closure captures linear array
+
+- name: linear_own_annotation
+  stdout: '[arrayi 1]
+
+    '
+
+- name: linear_double_set
+  compile_fail: consumed more than once
+
+- name: linear_closure_read_before
+  stdout: '0
+
+    '
+
+- name: linear_closure_escape
+  compile_fail: closure captures linear array
+
+- name: linear_closure_consumes
+  compile_fail: closure captures linear array
+
+- name: linear_closure_returned
+  compile_fail: closure captures linear array
+
+- name: linear_closure_escape_ok
+  stdout: '5
+
+    '
+
+- name: linear_recursive_readonly
+  stdout: '8
+
+    '
+
+- name: linear_recursive_thread
+  stdout: '1
+
+    '
+
+- name: linear_mutual_recursion
+  stdout: '8
+
+    '
+
+- name: linear_recursive_uaf
+  compile_fail: consumed more than once
+
+- name: linear_recursive_read_after_set
+  compile_fail: consumed by a destructive array update
+
+- name: linear_recursive_duplicate
+  compile_fail: consumed more than once in one call
+

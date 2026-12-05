@@ -1,0 +1,5 @@
+﻿data Box<X> = Box (value: X)
+
+unbox → (λb. (match b with Box v → v))
+map-box → (λb. (unbox b))
+[(map-box (Box 1)), (map-box (Box 2))]

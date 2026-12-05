@@ -1,0 +1,8 @@
+; The recursive call sits on contradictory match arms: the value is `Some` in
+; the outer match and `None` in the inner one, so that path is infeasible and
+; the call must be ignored rather than warned about.
+type Opt (Some (x: Int) | None)
+f → (λo: Opt n.
+  match o Some x → (match o None → (f o (+ n 1)) | Some y → 0)
+  | None → 0)
+(f (Some 1) 0)

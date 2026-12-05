@@ -1,0 +1,5 @@
+﻿f → (λa.
+  g → a
+  b → (arrayi-set g 0 1)
+  (arrayi-get a 0))
+(f (arrayi 2 0))

@@ -1,0 +1,9 @@
+; Pattern-bound ADT fields are proper subterms, so direct structural recursion
+; on them is proved by the size-change case rather than warned.
+data Tree = Leaf | Node (value: Int, left: Tree, right: Tree)
+
+rsum → (λt: Tree.
+  match t with
+    Leaf: 0,
+    Node v l r: (+ v (+ (rsum l) (rsum r))))
+(rsum (Node 1 Leaf Leaf))

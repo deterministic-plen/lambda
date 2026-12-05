@@ -1,0 +1,5 @@
+﻿twice → (λf x. (f (f x)))
+inc → (λx: Int. (+ x 1))
+data F = F (f: (Int -> Int))
+unbox → (λv. (match v with F g → g))
+(twice (unbox (F inc)) 40)

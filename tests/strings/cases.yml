@@ -45,3 +45,34 @@ cases:
   stdout: '[3, 3, 7, 1]
 
     '
+
+- name: str_index_cache
+  stdout: '[65, 128512, 233, 65, 128512, 233, 3]
+
+    '
+
+- name: read_result
+  stdout: '[65, 195, -1, -1, 65, 233, -1]
+
+    '
+- name: read_file_missing
+  stdout: '3
+
+    '
+- name: read_result_non_exhaustive
+  compile_fail: non-exhaustive match
+
+- name: read_file_exists
+  stdout: '[true, false]
+
+    '
+
+- name: read_signed_result
+  stdout: '[3, -6]
+
+    '
+
+- name: read_line_result
+  stdout: '["3", "5", "-1", "ab", "cd"]
+
+    '

@@ -1,0 +1,18 @@
+; PR-7 function summaries: the reader returns a product whose `newptr` field
+; is proved to advance (`newptr >= ptr + 1` while ptr < len) and to stay put at
+; the boundary.  compute_password's recursive argument is the projected field
+; of the callee's return value, so its rank proof needs those summary rows.
+; This program must compile without a may-not-halt warning.
+type Ret(newptr:Int, cval:Int)
+
+read_signed_no → (λ s ptr sign cval.
+  if (>= ptr (str-byte-length s)) then (Ret ptr cval)
+  else if (== (str-byte-at s ptr) 10) then (Ret (+ ptr 1) cval)
+       else (read_signed_no s (+ ptr 1) sign cval))
+
+compute_password → (λ s ptr rsum count.
+  if (>= ptr (str-byte-length s)) then count
+  else result → (read_signed_no s ptr 0 0)
+       (compute_password s result_newptr rsum (+ count 1)))
+
+(compute_password "12\n34\n" 0 0 0)

@@ -1,0 +1,18 @@
+﻿data Tree = Leaf | Node (value: Int, left: Tree, right: Tree)
+
+build → (λn: Int.
+  if (<= n 0) then Leaf
+  else l → (/ (- n 1) 2) (Node n (build l) (build l)))
+
+tsum → (λt: Tree. match t with Leaf: 0, Node v l r: (+ v (+ (tsum l) (tsum r))))
+
+shared → (build 6)
+
+mix → (λn: Int.
+  t → (Node n shared Leaf)
+  s → (tsum t)
+  s)
+
+a → (mix 1)
+b → (tsum shared)
+(== b 10)

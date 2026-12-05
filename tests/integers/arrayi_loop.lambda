@@ -3,10 +3,10 @@ fill → (λa i n.
   then a
   else (fill (arrayi-set a i (* i i)) (+ i 1) n))
 
-sum → (λa i n acc.
+local_sum → (λa i n acc.
   if (>= i n)
   then acc
-  else (sum a (+ i 1) n (+ acc (arrayi-get a i))))
+  else (local_sum a (+ i 1) n (+ acc (arrayi-get a i))))
 
 a → (fill (arrayi 1000 0) 0 1000)
-(sum a 0 1000 0)
+(local_sum a 0 1000 0)

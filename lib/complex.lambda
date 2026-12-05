@@ -43,12 +43,12 @@ Complex::toPolar → (λa: Complex.
     (PolarComplex (Complex::modulus a) (Complex::arg a))
 )
 
-; exp(a) = e^(a_re) * (cos(a_im) + i sin(a_im)).  The old code used
-; cos/sin(Complex::arg a), i.e. the *angle of a*, which is only correct when
+; exp(a) = local_e^(a_re) * (cos(a_im) + i sin(a_im)).  The old code used
+; cos/sin(Complex::arg a), i.local_e. the *angle of a*, which is only correct when
 ; a_im = 0.
 Complex::exp → (λa: Complex.
-  e → (exp a_re)
-  (Complex (* e (cos a_im)) (* e (sin a_im)))
+  local_e → (exp a_re)
+  (Complex (* local_e (cos a_im)) (* local_e (sin a_im)))
 )
 
 Complex::div → (λa: Complex b: Complex.

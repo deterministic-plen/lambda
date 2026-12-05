@@ -1,0 +1,3 @@
+apply1 → (λf. (f 0))
+ok → (λa. (apply1 (λi. (arrayi-get a i))))
+(ok (arrayi 2 5))

@@ -1,0 +1,2 @@
+﻿include "lib/GUI.lambda"
+Screen 1000000 1000000 (arrayb 3 0)

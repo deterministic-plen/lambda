@@ -1,0 +1,4 @@
+; The `_` arm only knows `n` differs from the earlier literal; that is not a
+; lower bound, so a countdown from -1 must still warn.
+down → (λn. match n 0 → 0 | _ → (down (- n 1)))
+if (== 0 1) then (down -1) else 0

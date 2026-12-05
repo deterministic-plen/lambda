@@ -1,0 +1,8 @@
+﻿include "string.lambda"
+
+; A static literal is immortal (side cache); str-append forces a heap string.
+static → "A😀é"
+heap → (str-append "A" "😀é")
+[(str-at static 0), (str-at static 1), (str-at static 2),
+ (str-at heap 0), (str-at heap 1), (str-at heap 2),
+ (str-codepoint-length heap)]

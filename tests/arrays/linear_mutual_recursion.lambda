@@ -1,0 +1,9 @@
+even-sum → (λa i n.
+  if (>= i n)
+  then 0
+  else (+ (arrayi-get a i) (odd-sum a (+ i 1) n)))
+odd-sum → (λa i n.
+  if (>= i n)
+  then 0
+  else (+ (arrayi-get a i) (even-sum a (+ i 1) n)))
+(even-sum (arrayi 4 2) 0 4)

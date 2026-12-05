@@ -1,0 +1,19 @@
+﻿include "string.lambda"
+
+; The original elves.txt bug: EOF was an Int sentinel and fell into the
+; fallback branch forever.  This reader confronts EOF as a separate arm.
+type Ret(next:Int, value:Int)
+
+read-signed → (λs: String ptr: Int sign: Int acc: Int.
+  match s[ptr]
+    '\n' → (Ret (+ ptr 1) (* sign acc))
+  | 'L' → (read-signed s (+ ptr 1) (-1) 0)
+  | 'R' → (read-signed s (+ ptr 1) 1 0)
+  | EOF → (Ret ptr (* sign acc))
+  | _ → if (ascii-digit? (s[ptr])) then
+          (read-signed s (+ ptr 1) sign (+ (- (s[ptr]) 48) (* 10 acc)))
+        else
+          (read-signed s (+ ptr 1) sign acc))
+
+r → (read-signed "L6\nR2" 0 1 0)
+[(Ret-next r), (Ret-value r)]

@@ -1,0 +1,2 @@
+﻿data Tree = Leaf | Node (v: Int, left: Tree, right: Tree)
+(Node 1 (Node 2 Leaf Leaf) Leaf)

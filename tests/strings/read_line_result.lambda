@@ -1,0 +1,18 @@
+﻿include "read-result.lambda"
+
+line → (λr: ReadResult<Line>.
+  match r
+    ReadOk v → (match v with Line t n → n)
+  | ReadEof → -1
+  | ReadErr c → -2)
+
+text → (λr: ReadResult<Line>.
+  match r
+    ReadOk v → (match v with Line t n → t)
+  | ReadEof → "<eof>"
+  | ReadErr c → "<err>")
+
+s → "ab\ncd"
+[(int->str (line (read-line-result s 0))), (int->str (line (read-line-result s 3))),
+ (int->str (line (read-line-result s 99))),
+ (text (read-line-result s 0)), (text (read-line-result s 3))]

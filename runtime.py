@@ -46,6 +46,20 @@ struct Value {
     void   *p;       /* string bytes, code pointer, or cons tail */
 };
 
+/* Lazily-built codepoint index for a UTF-8 String.  The first codepoint
+   access is O(n); every later s[i] / str-codepoint-length is O(1).  Keeping
+   the cache in an extended String allocation leaves ordinary Value memory
+   unchanged and allocates the index only when the program asks for it. */
+typedef struct StringIndex {
+    int64_t count;
+    int64_t offsets[];  /* count + 1 byte offsets; last is byte length */
+} StringIndex;
+
+typedef struct StringValue {
+    Value base;
+    StringIndex *index;
+} StringValue;
+
 struct EnvHeader {
     void (*dtor)(void *);
 };
@@ -187,7 +201,14 @@ static void pool_put(void *p, size_t n) {
 }
 
 static Value *value_alloc(int32_t tag) {
-    Value *v = (Value *)xmalloc(sizeof(Value));
+    Value *v;
+    if (tag == TAG_STRING) {
+        StringValue *sv = (StringValue *)xmalloc(sizeof(StringValue));
+        sv->index = NULL;
+        v = &sv->base;
+    } else {
+        v = (Value *)xmalloc(sizeof(Value));
+    }
     v->tag = tag;
     v->rc = 1;
     v->i = 0;
@@ -294,8 +315,14 @@ static ReleaseWork *release_work_slot(void) {
 #else
 static pthread_key_t release_work_key;
 static pthread_once_t release_work_once = PTHREAD_ONCE_INIT;
+static void release_work_destroy(void *raw) {
+    ReleaseWork *w = (ReleaseWork *)raw;
+    if (!w) return;
+    free(w->items);
+    free(w);
+}
 static void release_work_make(void) {
-    if (pthread_key_create(&release_work_key, NULL) != 0)
+    if (pthread_key_create(&release_work_key, release_work_destroy) != 0)
         fail("out of memory: release worklist key");
 }
 static ReleaseWork *release_work_slot(void) {
@@ -352,9 +379,13 @@ static void release_teardown(Value *v) {
             if (env->dtor) env->dtor(env);
         }
         break;
-    case TAG_STRING:
+    case TAG_STRING: {
+        StringValue *sv = (StringValue *)v;
+        free(sv->index);
+        sv->index = NULL;
         free(v->p);
         break;
+    }
     case TAG_ARRAYF:
     case TAG_ARRAYI:
         /* Must use the same size rule as pool_take (checked_array_bytes):
@@ -1488,6 +1519,10 @@ CMP_OP(le, <=)
 CMP_OP(gt, >)
 CMP_OP(ge, >=)
 
+/* Layout note: the first 15 fields are mirrored by %AdtArena in the generated
+   IR (compiler.py).  The inline constructor fast path reads `cap` (slot 0),
+   `count` (1), `words` (3), `rcs` (7) and `free_head` (8) directly, so do not
+   reorder those fields or change their C types. */
 typedef struct AdtArena {
     int64_t cap;
     int64_t count;
@@ -1496,7 +1531,48 @@ typedef struct AdtArena {
     int64_t edge_cap;
     int64_t edge_count;
     uint64_t *edges;
+    int64_t *rcs;             /* one refcount per row; 0 == row is free */
+    int64_t free_head;        /* head row id of the free list, or -1 */
+    int64_t free_count;
+    int64_t peak_count;       /* high-water mark of `count` */
+    int64_t alloc_count;      /* rows handed out (fresh + reused) */
+    int64_t fresh_count;      /* rows handed out by bumping `count` */
+    int64_t reuse_count;      /* rows handed out from the free list */
+    int64_t frame_limit;      /* rows larger than this are not recycled */
+    int64_t reclaim_count;
+    int64_t dropped_rows;     /* reclaimed but not recycled (over frame limit) */
+    int64_t retired_words_count, retired_words_cap;
+    uint64_t **retired_words;
+    int64_t retired_edges_count, retired_edges_cap;
+    uint64_t **retired_edges;
+    int arena_lock;
 } AdtArena;
+
+/* Thread-safety choice: one lock per arena, an atomic spinlock under
+   LAMBDA_ATOMIC_RC and a no-op in the single-threaded runtime.  Per-thread
+   free lists were the alternative, but a row can be dropped by a different
+   thread than the one that allocated it once values are passed between pmap
+   workers, so a single per-arena lock keeps allocation, reuse and reclamation
+   in one place and is simple to reason about.  Critical sections are short
+   bookkeeping paths; read-only field loads generated for matches never take
+   the lock (the front end currently rejects arena allocation inside pmap, see
+   compiler.check_pmap_function, so contention is limited to the runtime
+   entering/exiting arena data outside workers). */
+#ifdef LAMBDA_ATOMIC_RC
+static void arena_lock(AdtArena *a) {
+    while (__atomic_exchange_n(&a->arena_lock, 1, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&a->arena_lock, __ATOMIC_RELAXED)) {
+            /* spin briefly; arena critical sections are a few stores */
+        }
+    }
+}
+static void arena_unlock(AdtArena *a) {
+    __atomic_store_n(&a->arena_lock, 0, __ATOMIC_RELEASE);
+}
+#else
+static void arena_lock(AdtArena *a) { (void)a; }
+static void arena_unlock(AdtArena *a) { (void)a; }
+#endif
 
 /* Data arenas grow on demand.  They used to reserve 2,097,152 rows up front
    (16 MiB per word of row width, so about 176 MiB for a 10-field type and
@@ -1505,90 +1581,490 @@ typedef struct AdtArena {
    few rows.  Start small and double. */
 #define LAMBDA_ARENA_INITIAL_ROWS 1024
 #define LAMBDA_ARENA_INITIAL_EDGES 1024
+#define LAMBDA_ARENA_FRAME_LIMIT_DEFAULT 4096
+
+int64_t lambda_arena_row_limit = 0;
+static int64_t arena_row_limit(void);
+static int64_t arena_frame_limit(void);
+
+/* Buffers retired instead of freed by arena_resize in atomic builds.  Readers
+   load the words pointer without taking the lock, so an old buffer must stay
+   mapped until the terminator frees it (at most 2x the final capacity). */
+static void arena_retire(uint64_t ***list, int64_t *count, int64_t *cap,
+                         uint64_t *old) {
+    if (!old) return;
+    if (*count == *cap) {
+        int64_t ncap = *cap ? *cap * 2 : 4;
+        if ((uint64_t)ncap > (uint64_t)SIZE_MAX / sizeof(uint64_t *))
+            fail("out of memory growing the ADT arena retired list");
+        uint64_t **grown = (uint64_t **)realloc(
+            *list, (size_t)ncap * sizeof(uint64_t *));
+        if (!grown) fail("out of memory growing the ADT arena retired list");
+        *list = grown;
+        *cap = ncap;
+    }
+    (*list)[(*count)++] = old;
+}
 
 AdtArena *lambda_arena_new(int64_t width) {
     if (width < 0 || width > 64) fail("ADT arena width out of range");
+    lambda_arena_row_limit = arena_row_limit();
     AdtArena *a = (AdtArena *)xmalloc(sizeof(AdtArena));
+    memset(a, 0, sizeof(AdtArena));
     a->cap = LAMBDA_ARENA_INITIAL_ROWS;
-    a->count = 0;
+    if (lambda_arena_row_limit > 0 && lambda_arena_row_limit < a->cap)
+        a->cap = lambda_arena_row_limit;
     a->width = width;
     a->words = (uint64_t *)xmalloc((size_t)a->cap * (size_t)(width + 1) * sizeof(uint64_t));
+    a->rcs = (int64_t *)xmalloc((size_t)a->cap * sizeof(int64_t));
     a->edge_cap = LAMBDA_ARENA_INITIAL_EDGES;
-    a->edge_count = 0;
     a->edges = (uint64_t *)xmalloc((size_t)a->edge_cap * sizeof(uint64_t));
+    a->free_head = -1;
+    a->frame_limit = arena_frame_limit();
     return a;
+}
+
+static void arena_resize(AdtArena *a, int64_t cap) {
+    if (cap <= a->cap || cap > INT64_MAX / 2) fail("invalid ADT arena resize");
+    size_t row_words = (size_t)(a->width + 1);
+    if ((uint64_t)cap > (uint64_t)SIZE_MAX / (row_words * sizeof(uint64_t)))
+        fail("out of memory growing ADT arena");
+#ifdef LAMBDA_ATOMIC_RC
+    /* Readers load the words pointer without taking the lock, so an old
+       buffer cannot be freed while another thread might still be reading it.
+       Keep it until lambda_arena_free (peak memory stays within 2x). */
+    uint64_t *fresh_words = (uint64_t *)xmalloc(
+        (size_t)cap * row_words * sizeof(uint64_t));
+    memcpy(fresh_words, a->words,
+           (size_t)a->cap * row_words * sizeof(uint64_t));
+    arena_retire(&a->retired_words, &a->retired_words_count,
+                 &a->retired_words_cap, a->words);
+    a->words = fresh_words;
+#else
+    uint64_t *words = (uint64_t *)realloc(
+        a->words, (size_t)cap * row_words * sizeof(uint64_t));
+    if (!words) fail("out of memory growing ADT arena");
+    a->words = words;
+#endif
+    int64_t *rcs = (int64_t *)xmalloc((size_t)cap * sizeof(int64_t));
+    memcpy(rcs, a->rcs, (size_t)a->cap * sizeof(int64_t));
+    free(a->rcs);
+    a->rcs = rcs;
+    a->cap = cap;
 }
 
 static void arena_grow(AdtArena *a) {
     if (a->cap > INT64_MAX / 2) fail("ADT arena is too large");
-    int64_t cap = a->cap * 2;
-    size_t row_words = (size_t)(a->width + 1);
-    if ((uint64_t)cap > (uint64_t)SIZE_MAX / (row_words * sizeof(uint64_t)))
-        fail("out of memory growing ADT arena");
-    a->words = (uint64_t *)realloc(a->words, (size_t)cap * row_words * sizeof(uint64_t));
-    if (!a->words) fail("out of memory growing ADT arena");
-    a->cap = cap;
+    arena_resize(a, a->cap * 2);
 }
 
-static inline int64_t arena_reserve(AdtArena *a, int64_t tag) {
-    if (!a) fail("null ADT arena");
-    if (a->count >= a->cap) arena_grow(a);
-    int64_t id = a->count++;
+static int64_t arena_row_limit(void) {
+    /* Read the environment once: doing getenv() per arena allocation costs
+       about 1 us and turned a 1M-node tree build into a multi-second path. */
+    static int initialized = 0;
+    static int64_t limit = 0;
+    if (initialized) return limit;
+    initialized = 1;
+    const char *raw = getenv("LAMBDA_ARENA_MAX_ROWS");
+    if (!raw || !*raw) return limit;
+    char *end = NULL;
+    long long parsed = strtoll(raw, &end, 10);
+    if (end == raw || (end && *end != '\0') || parsed < 0) {
+        fail("LAMBDA_ARENA_MAX_ROWS must be a non-negative integer");
+    }
+    limit = (int64_t)parsed;
+    return limit;
+}
+
+static int64_t arena_frame_limit(void) {
+    /* F.5: blocks larger than the frame limit are not recycled.  Arena rows
+       have a fixed width per arena (at most 64 fields == 528 bytes), so the
+       default 4 KiB never triggers; the knob exists for tests and for a future
+       variable-width row representation.  Zero disables the limit. */
+    static int initialized = 0;
+    static int64_t limit = LAMBDA_ARENA_FRAME_LIMIT_DEFAULT;
+    if (initialized) return limit;
+    initialized = 1;
+    const char *raw = getenv("LAMBDA_ARENA_FRAME_LIMIT");
+    if (!raw || !*raw) return limit;
+    char *end = NULL;
+    long long parsed = strtoll(raw, &end, 10);
+    if (end == raw || (end && *end != '\0') || parsed < 0) {
+        fail("LAMBDA_ARENA_FRAME_LIMIT must be a non-negative integer");
+    }
+    limit = (int64_t)parsed;
+    return limit;
+}
+
+/* Reserve one row with the arena lock already held.  A free-list row is reused
+   when one is available, so `count` is a high-water mark rather than one row
+   per allocation. */
+static int64_t arena_reserve_locked(AdtArena *a, int64_t tag) {
+    int64_t limit = arena_row_limit();
+    if (a->free_head >= 0) {
+        int64_t id = a->free_head;
+        uint64_t *row = a->words + (size_t)id * (size_t)(a->width + 1);
+        a->free_head = (int64_t)row[0];
+        a->free_count--;
+        a->rcs[id] = 1;
+        row[0] = (uint64_t)tag;
+        a->alloc_count++;
+        a->reuse_count++;
+        return id;
+    }
+    int64_t id;
+    if (limit > 0 && a->count >= limit) {
+        arena_unlock(a);
+        fail("ADT arena row limit exceeded (LAMBDA_ARENA_MAX_ROWS); "
+             "the live data set did not fit in the configured cap");
+    }
+    if (a->count >= a->cap) {
+        if (limit > 0) {
+            int64_t target = a->cap * 2;
+            if (target > limit) target = limit;
+            if (target <= a->cap) {
+                arena_unlock(a);
+                fail("ADT arena row limit exceeded (LAMBDA_ARENA_MAX_ROWS)");
+            }
+            arena_resize(a, target);
+        } else {
+            arena_grow(a);
+        }
+    }
+    id = a->count++;
     uint64_t *row = a->words + (size_t)id * (size_t)(a->width + 1);
     row[0] = (uint64_t)tag;
+    a->rcs[id] = 1;
+    a->alloc_count++;
+    a->fresh_count++;
+    if (a->count > a->peak_count) a->peak_count = a->count;
     return id;
 }
 
 int64_t lambda_arena_alloc(AdtArena *a, int64_t tag) {
-    return arena_reserve(a, tag);
+    if (!a) fail("null ADT arena");
+    arena_lock(a);
+    int64_t id = arena_reserve_locked(a, tag);
+    arena_unlock(a);
+    return id;
+}
+
+static int64_t arena_alloc_fields(AdtArena *a, int64_t tag,
+                                  int count, const uint64_t *vals) {
+    if (!a) fail("null ADT arena");
+    arena_lock(a);
+    int64_t id = arena_reserve_locked(a, tag);
+    uint64_t *row = a->words + (size_t)id * (size_t)(a->width + 1);
+    for (int i = 0; i < count; i++) row[i + 1] = vals[i];
+    arena_unlock(a);
+    return id;
+}
+
+/* Extra reference for a value stored in a constructor field.  Generated code
+   calls this when the field value is a borrow of a row owned elsewhere; a
+   freshly allocated field is moved instead and needs no retain. */
+void lambda_arena_retain(AdtArena *a, int64_t id) {
+    if (!a) fail("null ADT arena");
+    arena_lock(a);
+    if (id < 0 || id >= a->count) {
+        arena_unlock(a);
+        fail("ADT arena retain out of bounds");
+    }
+    if (a->rcs[id] < 0) {
+        /* Nullary constructors are shared immortal singletons: a retain is a
+           no-op and a matching release never frees them. */
+        arena_unlock(a);
+        return;
+    }
+    if (a->rcs[id] == 0) {
+        arena_unlock(a);
+        fail("ADT arena row retained after it was freed");
+    }
+    a->rcs[id]++;
+    arena_unlock(a);
+}
+
+/* Mark a row immortal (rc == -1): retains/releases are no-ops.  Used for
+   nullary constructors such as `Leaf`, which are program-lifetime singletons. */
+void lambda_arena_make_immortal(AdtArena *a, int64_t id) {
+    if (!a) fail("null ADT arena");
+    arena_lock(a);
+    if (id < 0 || id >= a->count) {
+        arena_unlock(a);
+        fail("ADT arena immortal id out of bounds");
+    }
+    a->rcs[id] = -1;
+    arena_unlock(a);
+}
+
+/* Drop one reference.  Returns 1 when the caller now holds the last reference
+   and must run the generated destructor (release the row's children, then
+   reclaim the row), 0 otherwise. */
+int64_t lambda_arena_dec(AdtArena *a, int64_t id) {
+    if (!a) fail("null ADT arena");
+    arena_lock(a);
+    if (id < 0 || id >= a->count) {
+        arena_unlock(a);
+        fail("ADT arena release out of bounds");
+    }
+    if (a->rcs[id] < 0) {
+        arena_unlock(a);
+        return 0;
+    }
+    if (a->rcs[id] == 0) {
+        arena_unlock(a);
+        fail("ADT arena row released after it was freed");
+    }
+    a->rcs[id]--;
+    int64_t zero = a->rcs[id] == 0;
+    arena_unlock(a);
+    return zero;
+}
+
+void lambda_arena_reclaim(AdtArena *a, int64_t id) {
+    if (!a) fail("null ADT arena");
+    arena_lock(a);
+    int64_t row_bytes = (a->width + 2) * (int64_t)sizeof(uint64_t);
+    a->reclaim_count++;
+    if (a->frame_limit > 0 && row_bytes > a->frame_limit) {
+        /* Over the frame limit: do not recycle.  The arena is one contiguous
+           block per type, so the row cannot be returned to malloc; it is left
+           dead and counted in `dropped` instead of corrupting the free list. */
+        a->dropped_rows++;
+    } else {
+        uint64_t *row = a->words + (size_t)id * (size_t)(a->width + 1);
+        row[0] = (uint64_t)a->free_head;
+        a->free_head = id;
+        a->free_count++;
+    }
+    a->rcs[id] = 0;
+    arena_unlock(a);
 }
 
 void lambda_arena_set(AdtArena *a, int64_t id, int64_t slot, uint64_t value);
 
+int64_t lambda_arena_mark(AdtArena *a) {
+    if (!a) fail("null ADT arena");
+    arena_lock(a);
+    int64_t count = a->count;
+    arena_unlock(a);
+    return count;
+}
+int64_t lambda_arena_mark_edges(AdtArena *a) {
+    if (!a) fail("null ADT arena");
+    arena_lock(a);
+    int64_t count = a->edge_count;
+    arena_unlock(a);
+    return count;
+}
+void lambda_arena_reset(AdtArena *a, int64_t rows, int64_t edges) {
+    if (!a) fail("null ADT arena");
+    arena_lock(a);
+    if (rows < 0 || rows > a->count || edges < 0 || edges > a->edge_count) {
+        arena_unlock(a);
+        fail("invalid ADT arena reset mark");
+    }
+    /* Rows at or above the mark stop existing, so free-list entries pointing
+       at them must be discarded: keeping one would hand out a row the reset
+       has already declared dead.  Free rows below the mark stay recyclable. */
+    if (a->count > a->peak_count) a->peak_count = a->count;
+    if (a->free_head >= 0) {
+        int64_t kept_head = -1;
+        int64_t kept = 0;
+        int64_t id = a->free_head;
+        while (id >= 0) {
+            uint64_t *row = a->words + (size_t)id * (size_t)(a->width + 1);
+            int64_t next = (int64_t)row[0];
+            if (id < rows) {
+                row[0] = (uint64_t)kept_head;
+                kept_head = id;
+                kept++;
+            }
+            id = next;
+        }
+        a->free_head = kept_head;
+        a->free_count = kept;
+    }
+    a->count = rows;
+    a->edge_count = edges;
+    arena_unlock(a);
+}
+
 int64_t lambda_arena_alloc1(AdtArena *a, int64_t tag, uint64_t v0) {
-    int64_t id = arena_reserve(a, tag);
-    uint64_t *row = a->words + (size_t)id * (size_t)(a->width + 1);
-    row[1] = v0;
-    return id;
+    uint64_t vals[1] = { v0 };
+    return arena_alloc_fields(a, tag, 1, vals);
 }
 int64_t lambda_arena_alloc2(AdtArena *a, int64_t tag, uint64_t v0, uint64_t v1) {
-    int64_t id = arena_reserve(a, tag);
-    uint64_t *row = a->words + (size_t)id * (size_t)(a->width + 1);
-    row[1] = v0; row[2] = v1;
-    return id;
+    uint64_t vals[2] = { v0, v1 };
+    return arena_alloc_fields(a, tag, 2, vals);
 }
 int64_t lambda_arena_alloc3(AdtArena *a, int64_t tag, uint64_t v0, uint64_t v1, uint64_t v2) {
-    int64_t id = arena_reserve(a, tag);
-    uint64_t *row = a->words + (size_t)id * (size_t)(a->width + 1);
-    row[1] = v0; row[2] = v1; row[3] = v2;
-    return id;
+    uint64_t vals[3] = { v0, v1, v2 };
+    return arena_alloc_fields(a, tag, 3, vals);
 }
 int64_t lambda_arena_alloc4(AdtArena *a, int64_t tag, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3) {
-    int64_t id = arena_reserve(a, tag);
-    uint64_t *row = a->words + (size_t)id * (size_t)(a->width + 1);
-    row[1] = v0; row[2] = v1; row[3] = v2; row[4] = v3;
-    return id;
+    uint64_t vals[4] = { v0, v1, v2, v3 };
+    return arena_alloc_fields(a, tag, 4, vals);
 }
 
 
 void lambda_arena_set(AdtArena *a, int64_t id, int64_t slot, uint64_t value) {
-    if (!a || id < 0 || id >= a->count || slot < 0 || slot >= a->width) fail("ADT arena set out of bounds");
+    if (!a) fail("null ADT arena");
+    arena_lock(a);
+    if (id < 0 || id >= a->count || slot < 0 || slot >= a->width) {
+        arena_unlock(a);
+        fail("ADT arena set out of bounds");
+    }
     a->words[(size_t)id * (size_t)(a->width + 1) + (size_t)slot + 1] = value;
+    arena_unlock(a);
 }
 
 uint64_t lambda_arena_get(AdtArena *a, int64_t id, int64_t slot) {
-    if (!a || id < 0 || id >= a->count || slot < 0 || slot >= a->width) fail("ADT arena get out of bounds");
-    return a->words[(size_t)id * (size_t)(a->width + 1) + (size_t)slot + 1];
+    if (!a) fail("null ADT arena");
+    arena_lock(a);
+    if (id < 0 || id >= a->count || slot < 0 || slot >= a->width) {
+        arena_unlock(a);
+        fail("ADT arena get out of bounds");
+    }
+    uint64_t value = a->words[(size_t)id * (size_t)(a->width + 1) + (size_t)slot + 1];
+    arena_unlock(a);
+    return value;
 }
 
+/* Raw row access is only safe while the arena cannot grow (no lock is held
+   across the returned pointer).  It is kept for diagnostics; generated code
+   uses lambda_arena_get. */
 uint64_t *lambda_arena_row(AdtArena *a, int64_t id) {
     if (!a || id < 0 || id >= a->count) fail("ADT arena row out of bounds");
     return a->words + (size_t)id * (size_t)(a->width + 1) + 1;
 }
 
 int64_t lambda_arena_tag(AdtArena *a, int64_t id) {
-    if (!a || id < 0 || id >= a->count) fail("ADT arena tag out of bounds");
-    return (int64_t)a->words[(size_t)id * (size_t)(a->width + 1)];
+    if (!a) fail("null ADT arena");
+    arena_lock(a);
+    if (id < 0 || id >= a->count) {
+        arena_unlock(a);
+        fail("ADT arena tag out of bounds");
+    }
+    int64_t tag = (int64_t)a->words[(size_t)id * (size_t)(a->width + 1)];
+    arena_unlock(a);
+    return tag;
+}
+
+/* ------------------------------------------------------------------ */
+/* Iterative ADT teardown                                              */
+/* ------------------------------------------------------------------ */
+/* A generated destructor releases one node and enqueues its arena children
+   instead of recursing, so the C stack depth does not grow with the data
+   depth (the 1M-node-deep arena test requires that).  The worklist is thread
+   local in atomic builds, mirroring the boxed-value release worklist. */
+typedef void (*ArenaFreeStep)(AdtArena *, int64_t);
+
+typedef struct ArenaDropItem {
+    AdtArena *arena;
+    ArenaFreeStep step;
+    int64_t id;
+} ArenaDropItem;
+
+typedef struct ArenaDropWork {
+    ArenaDropItem *items;
+    size_t count;
+    size_t cap;
+    int busy;
+} ArenaDropWork;
+
+#ifdef LAMBDA_ATOMIC_RC
+#ifdef _WIN32
+static ArenaDropWork *arena_drop_work_slot(void) {
+    static volatile LONG key = -1;
+    if (key == -1) {
+        DWORD fresh = TlsAlloc();
+        if (fresh == TLS_OUT_OF_INDEXES) fail("out of memory: arena TLS slot");
+        if (InterlockedCompareExchange(&key, (LONG)fresh, -1) != -1) {
+            TlsFree(fresh); /* another thread installed first */
+        }
+    }
+    ArenaDropWork *w = (ArenaDropWork *)TlsGetValue((DWORD)key);
+    if (!w) {
+        w = (ArenaDropWork *)calloc(1, sizeof(ArenaDropWork));
+        if (!w) fail("out of memory: arena drop worklist");
+        TlsSetValue((DWORD)key, w);
+    }
+    return w;
+}
+#else
+static pthread_key_t arena_drop_work_key;
+static pthread_once_t arena_drop_work_once = PTHREAD_ONCE_INIT;
+static void arena_drop_work_destroy(void *raw) {
+    ArenaDropWork *w = (ArenaDropWork *)raw;
+    if (!w) return;
+    free(w->items);
+    free(w);
+}
+static void arena_drop_work_make(void) {
+    if (pthread_key_create(&arena_drop_work_key, arena_drop_work_destroy) != 0)
+        fail("out of memory: arena drop worklist key");
+}
+static ArenaDropWork *arena_drop_work_slot(void) {
+    pthread_once(&arena_drop_work_once, arena_drop_work_make);
+    ArenaDropWork *w = (ArenaDropWork *)pthread_getspecific(arena_drop_work_key);
+    if (!w) {
+        w = (ArenaDropWork *)calloc(1, sizeof(ArenaDropWork));
+        if (!w) fail("out of memory: arena drop worklist");
+        pthread_setspecific(arena_drop_work_key, w);
+    }
+    return w;
+}
+#endif
+#else
+/* The non-atomic runtime is single-threaded; a plain static keeps the hot
+   path branch-free and avoids a TLS section in every executable. */
+static ArenaDropWork g_arena_drop_work;
+static ArenaDropWork *arena_drop_work_slot(void) {
+    return &g_arena_drop_work;
+}
+#endif
+
+static void arena_drop_push(AdtArena *a, ArenaFreeStep step, int64_t id) {
+    ArenaDropWork *w = arena_drop_work_slot();
+    if (w->count == w->cap) {
+        size_t cap = w->cap ? w->cap * 2 : 32;
+        ArenaDropItem *items = (ArenaDropItem *)realloc(
+            w->items, cap * sizeof(ArenaDropItem));
+        if (!items) fail("out of memory growing the arena drop worklist");
+        w->items = items;
+        w->cap = cap;
+    }
+    w->items[w->count].arena = a;
+    w->items[w->count].step = step;
+    w->items[w->count].id = id;
+    w->count++;
+}
+
+/* Queue a child row for teardown while a destructor step is running.  The
+   step is passed as an opaque pointer so the generated IR does not need a
+   typed function-pointer ABI. */
+void lambda_arena_enqueue_drop(AdtArena *a, void *step_raw, int64_t id) {
+    if (!a) fail("null ADT arena");
+    arena_drop_push(a, (ArenaFreeStep)step_raw, id);
+}
+
+/* Drop the reference held by a scope, then drain every queued child. */
+void lambda_arena_drop(AdtArena *a, void *step_raw, int64_t id) {
+    if (!a) return;
+    ArenaFreeStep step = (ArenaFreeStep)step_raw;
+    ArenaDropWork *w = arena_drop_work_slot();
+    if (w->busy) {
+        arena_drop_push(a, step, id);
+        return;
+    }
+    w->busy = 1;
+    arena_drop_push(a, step, id);
+    while (w->count) {
+        ArenaDropItem item = w->items[--w->count];
+        item.step(item.arena, item.id);
+    }
+    w->busy = 0;
 }
 
 static void arena_edge_grow(AdtArena *a) {
@@ -1596,20 +2072,33 @@ static void arena_edge_grow(AdtArena *a) {
     int64_t cap = a->edge_cap * 2;
     if ((uint64_t)cap > (uint64_t)SIZE_MAX / sizeof(uint64_t))
         fail("out of memory growing ADT edge arena");
-    a->edges = (uint64_t *)realloc(a->edges, (size_t)cap * sizeof(uint64_t));
-    if (!a->edges) fail("out of memory growing ADT edge arena");
+#ifdef LAMBDA_ATOMIC_RC
+    uint64_t *fresh = (uint64_t *)xmalloc((size_t)cap * sizeof(uint64_t));
+    memcpy(fresh, a->edges, (size_t)a->edge_cap * sizeof(uint64_t));
+    arena_retire(&a->retired_edges, &a->retired_edges_count,
+                 &a->retired_edges_cap, a->edges);
+    a->edges = fresh;
+#else
+    uint64_t *edges = (uint64_t *)realloc(a->edges, (size_t)cap * sizeof(uint64_t));
+    if (!edges) fail("out of memory growing ADT edge arena");
+    a->edges = edges;
+#endif
     a->edge_cap = cap;
 }
 
 int64_t lambda_arena_attach_list(AdtArena *a, Value *list) {
     if (!a) fail("null ADT arena");
+    arena_lock(a);
     int64_t count = 0;
     Value *cur = list;
     while (cur && cur->tag == TAG_CONS) {
         count++;
         cur = (Value *)cur->p;
     }
-    if (cur && cur->tag != TAG_NIL) fail("ADT child list is not a proper list");
+    if (cur && cur->tag != TAG_NIL) {
+        arena_unlock(a);
+        fail("ADT child list is not a proper list");
+    }
     if (a->edge_count + count + 1 > a->edge_cap) {
         while (a->edge_count + count + 1 > a->edge_cap) arena_edge_grow(a);
     }
@@ -1618,28 +2107,57 @@ int64_t lambda_arena_attach_list(AdtArena *a, Value *list) {
     a->edge_count += count + 1;
     cur = list;
     for (int64_t i = 0; i < count; i++) {
-        if (!cur || cur->tag != TAG_CONS) fail("ADT child list changed during attach");
+        if (!cur || cur->tag != TAG_CONS) {
+            arena_unlock(a);
+            fail("ADT child list changed during attach");
+        }
         Value *head = (Value *)(intptr_t)cur->i;
         Value *tail = (Value *)cur->p;
         a->edges[start + 1 + i] = (uint64_t)lambda_get_int(head);
         cur = tail;
     }
+    arena_unlock(a);
     lambda_release(list);
     return start;
 }
 
 Value *lambda_arena_get_list(AdtArena *a, int64_t start) {
-    if (!a || start < 0 || start >= a->edge_count) fail("ADT child list out of bounds");
+    if (!a) fail("null ADT arena");
+    arena_lock(a);
+    if (start < 0 || start >= a->edge_count) {
+        arena_unlock(a);
+        fail("ADT child list out of bounds");
+    }
     int64_t count = (int64_t)a->edges[start];
     Value *out = lambda_nil();
     for (int64_t i = count - 1; i >= 0; i--) {
         out = lambda_cons(lambda_box_int((int64_t)a->edges[start + 1 + i]), out);
     }
+    arena_unlock(a);
     return out;
 }
 
 void lambda_arena_free(AdtArena *a) {
     if (!a) return;
+    if (getenv("LAMBDA_ARENA_STATS")) {
+        int64_t peak = a->peak_count > a->count ? a->peak_count : a->count;
+        fprintf(stderr,
+                "arena rows: %lld peak=%lld allocs=%lld fresh=%lld "
+                "reclaims=%lld reused=%lld free=%lld dropped=%lld "
+                "limit=%lld frame_limit=%lld\n",
+                (long long)a->count, (long long)peak,
+                (long long)a->alloc_count, (long long)a->fresh_count,
+                (long long)a->reclaim_count, (long long)a->reuse_count,
+                (long long)a->free_count, (long long)a->dropped_rows,
+                (long long)lambda_arena_row_limit, (long long)a->frame_limit);
+    }
+    for (int64_t i = 0; i < a->retired_words_count; i++)
+        free(a->retired_words[i]);
+    free(a->retired_words);
+    for (int64_t i = 0; i < a->retired_edges_count; i++)
+        free(a->retired_edges[i]);
+    free(a->retired_edges);
+    free(a->rcs);
     free(a->words);
     free(a->edges);
     free(a);
@@ -1784,30 +2302,103 @@ int64_t lambda_str_utf8_at(Value *s, int64_t byte_off) {
     return utf8_decode_one((const unsigned char *)s->p, s->i, byte_off, &next);
 }
 
-int64_t lambda_str_codepoint_at(Value *s, int64_t index) {
-    if (!s || s->tag != TAG_STRING) fail_type("String", s);
-    if (index < 0) return -1;
-    int64_t off = 0, count = 0;
+/* Immortal strings emitted as static %Value globals cannot carry the extended
+   StringValue cache.  Keep their indices in a tiny lock-free side table; they
+   live for the process lifetime, so no removal is needed. */
+typedef struct StringIndexNode {
+    Value *s;
+    StringIndex *index;
+    struct StringIndexNode *next;
+} StringIndexNode;
+
+static StringIndexNode *g_string_indexes = NULL;
+
+static StringIndex *build_string_index(Value *s) {
+    const unsigned char *bytes = (const unsigned char *)s->p;
+    int64_t count = 0, off = 0;
     while (off < s->i) {
         int64_t next = 0;
-        int64_t cp = utf8_decode_one((const unsigned char *)s->p, s->i, off, &next);
-        if (count == index) return cp;
+        (void)utf8_decode_one(bytes, s->i, off, &next);
         count++;
         off = next > off ? next : off + 1;
     }
-    return -1;
+    StringIndex *fresh = (StringIndex *)xmalloc(
+        sizeof(StringIndex) + (size_t)(count + 1) * sizeof(int64_t));
+    fresh->count = count;
+    off = 0;
+    for (int64_t i = 0; i < count; i++) {
+        fresh->offsets[i] = off;
+        int64_t next = 0;
+        (void)utf8_decode_one(bytes, s->i, off, &next);
+        off = next > off ? next : off + 1;
+    }
+    fresh->offsets[count] = s->i;
+    return fresh;
+}
+
+static StringIndex *immortal_string_index(Value *s) {
+#ifdef LAMBDA_ATOMIC_RC
+    StringIndexNode *node = __atomic_load_n(&g_string_indexes, __ATOMIC_ACQUIRE);
+#else
+    StringIndexNode *node = g_string_indexes;
+#endif
+    for (; node; node = node->next) {
+        if (node->s == s) return node->index;
+    }
+    StringIndex *index = build_string_index(s);
+    StringIndexNode *fresh = (StringIndexNode *)xmalloc(sizeof(StringIndexNode));
+    fresh->s = s;
+    fresh->index = index;
+#ifdef LAMBDA_ATOMIC_RC
+    StringIndexNode *old = __atomic_load_n(&g_string_indexes, __ATOMIC_RELAXED);
+    do {
+        fresh->next = old;
+    } while (!__atomic_compare_exchange_n(&g_string_indexes, &old, fresh, 0,
+                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+#else
+    fresh->next = g_string_indexes;
+    g_string_indexes = fresh;
+#endif
+    return index;
+}
+
+static StringIndex *string_index(Value *s) {
+    if (s->rc < 0) return immortal_string_index(s);
+    StringValue *sv = (StringValue *)s;
+#ifdef LAMBDA_ATOMIC_RC
+    StringIndex *cached = __atomic_load_n(&sv->index, __ATOMIC_ACQUIRE);
+#else
+    StringIndex *cached = sv->index;
+#endif
+    if (cached) return cached;
+    StringIndex *fresh = build_string_index(s);
+#ifdef LAMBDA_ATOMIC_RC
+    StringIndex *expected = NULL;
+    if (!__atomic_compare_exchange_n(&sv->index, &expected, fresh, 0,
+                                     __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        free(fresh);
+        return expected;
+    }
+    return fresh;
+#else
+    sv->index = fresh;
+    return fresh;
+#endif
+}
+
+int64_t lambda_str_codepoint_at(Value *s, int64_t index) {
+    if (!s || s->tag != TAG_STRING) fail_type("String", s);
+    if (index < 0) return -1;
+    StringIndex *idx = string_index(s);
+    if (index >= idx->count) return -1;
+    int64_t next = 0;
+    return utf8_decode_one((const unsigned char *)s->p, s->i,
+                           idx->offsets[index], &next);
 }
 
 int64_t lambda_str_codepoint_length(Value *s) {
     if (!s || s->tag != TAG_STRING) fail_type("String", s);
-    int64_t off = 0, count = 0;
-    while (off < s->i) {
-        int64_t next = 0;
-        (void)utf8_decode_one((const unsigned char *)s->p, s->i, off, &next);
-        count++;
-        off = next > off ? next : off + 1;
-    }
-    return count;
+    return string_index(s)->count;
 }
 
 int64_t lambda_str_valid_utf8(Value *s) {
@@ -2425,6 +3016,8 @@ Value *lambda_op_popcount(Value *v) {
     return lambda_box_int((int64_t)__builtin_popcountll((unsigned long long)x));
 }
 
+void lambda_stack_guard_thread(void);
+
 /* ------------------------------------------------------------------ */
 /* list reductions, ranges, map/pmap                                   */
 /* ------------------------------------------------------------------ */
@@ -2627,6 +3220,7 @@ static DWORD WINAPI pmap_thread_main(LPVOID p) {
 }
 #else
 static void *pmap_thread_main(void *p) {
+    lambda_stack_guard_thread();
     pmap_run_range((PMapJob *)p);
     return NULL;
 }
@@ -2730,6 +3324,7 @@ static DWORD WINAPI array_pmap_thread_main(LPVOID p) {
 }
 #else
 static void *array_pmap_thread_main(void *p) {
+    lambda_stack_guard_thread();
     array_pmap_run((ArrayPMapJob *)p);
     return NULL;
 }
@@ -2833,6 +3428,7 @@ static DWORD WINAPI arrayf_pmap_thread_main(LPVOID p) {
 }
 #else
 static void *arrayf_pmap_thread_main(void *p) {
+    lambda_stack_guard_thread();
     arrayf_pmap_run((ArrayFPMapJob *)p);
     return NULL;
 }
@@ -2866,6 +3462,7 @@ static DWORD WINAPI rawf_pmap_thread_main(LPVOID p) {
 }
 #else
 static void *rawf_pmap_thread_main(void *p) {
+    lambda_stack_guard_thread();
     rawf_pmap_run((RawFPMapJob *)p);
     return NULL;
 }
@@ -2897,6 +3494,7 @@ static DWORD WINAPI rawloop_thread_main(LPVOID p) {
 typedef struct RawLoopPosix { RawLoopArg *a; int64_t lo, hi; } RawLoopPosix;
 static void *rawloop_thread_main(void *p) {
     RawLoopPosix *w = (RawLoopPosix *)p;
+    lambda_stack_guard_thread();
     rawloop_run(w->a, w->lo, w->hi);
     return NULL;
 }
@@ -3743,6 +4341,10 @@ declare %Value* @lambda_op_ge(%Value*, %Value*)
 declare %Value* @lambda_op_cons(%Value*, %Value*)
 declare %Value* @lambda_op_head(%Value*)
 declare %AdtArena* @lambda_arena_new(i64)
+@lambda_arena_row_limit = external global i64
+declare i64 @lambda_arena_mark(%AdtArena*)
+declare i64 @lambda_arena_mark_edges(%AdtArena*)
+declare void @lambda_arena_reset(%AdtArena*, i64, i64)
 declare i64 @lambda_arena_alloc(%AdtArena*, i64)
 declare i64 @lambda_arena_alloc1(%AdtArena*, i64, i64)
 declare i64 @lambda_arena_alloc2(%AdtArena*, i64, i64, i64)
@@ -3754,6 +4356,12 @@ declare i64* @lambda_arena_row(%AdtArena*, i64)
 declare i64 @lambda_arena_tag(%AdtArena*, i64)
 declare i64 @lambda_arena_attach_list(%AdtArena*, %Value*)
 declare %Value* @lambda_arena_get_list(%AdtArena*, i64)
+declare void @lambda_arena_retain(%AdtArena*, i64)
+declare void @lambda_arena_make_immortal(%AdtArena*, i64)
+declare i64 @lambda_arena_dec(%AdtArena*, i64)
+declare void @lambda_arena_reclaim(%AdtArena*, i64)
+declare void @lambda_arena_enqueue_drop(%AdtArena*, i8*, i64)
+declare void @lambda_arena_drop(%AdtArena*, i8*, i64)
 declare void @lambda_arena_free(%AdtArena*)
 declare i64 @lambda_adt_tag(%Value* nocapture) readonly
 declare %Value* @lambda_adt_field(%Value*, i64)
@@ -3857,6 +4465,20 @@ declare %Value* @lambda_op_arrayi_get(%Value*, %Value*)
 declare %Value* @lambda_op_arrayi_set(%Value*, %Value*, %Value*)
 declare %Value* @lambda_op_arrayi_length(%Value*)
 declare %Value* @lambda_op_arrayi_clone(%Value*)
+declare %Value* @lambda_op_arrayg_new(%Value*, %Value*)
+declare %Value* @lambda_op_arrayg_get(%Value*, %Value*)
+declare %Value* @lambda_op_arrayg_set(%Value*, %Value*, %Value*)
+declare %Value* @lambda_op_arrayg_length(%Value*)
+declare %Value* @lambda_op_arrayg_clone(%Value*)
+declare %Value* @lambda_op_arrayf_sum(%Value*)
+declare %Value* @lambda_op_arrayi_sum(%Value*)
+declare %Value* @lambda_op_arrayf_get_unchecked(%Value*, %Value*)
+declare %Value* @lambda_op_arrayf_pmap_into(%Value*, %Value*, %Value*)
+declare %Value* @lambda_op_world_new(%Value*)
+declare %Value* @lambda_op_world_get(%Value*, %Value*)
+declare %Value* @lambda_op_world_set(%Value*, %Value*, %Value*)
+declare %Value* @lambda_op_world_length(%Value*)
+declare %Value* @lambda_op_world_clone(%Value*)
 declare %Value* @lambda_op_arrayb_new(%Value*, %Value*)
 declare %Value* @lambda_op_arrayb_get(%Value*, %Value*)
 declare %Value* @lambda_op_arrayb_set(%Value*, %Value*, %Value*)

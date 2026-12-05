@@ -1,0 +1,3 @@
+﻿apply2 → (λf: (Int -> Int). (f 41))
+inc → (λx: Int -> Int. (+ x 1))
+(apply2 inc)

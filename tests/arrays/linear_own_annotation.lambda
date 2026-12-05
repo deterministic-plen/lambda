@@ -1,0 +1,2 @@
+﻿consume → (λa: own. (arrayi-set a 0 7))
+(consume (arrayi 1 0))

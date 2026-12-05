@@ -1,0 +1,15 @@
+data B = B0 | B1 (value: Int)
+data A = A0 | A1 (b: B, value: Int)
+
+mkb -> (λn: Int. (B1 n))
+mka -> (λn: Int. (A1 (mkb n) n))
+
+sumb -> (λb: B. match b with B0: 0, B1 v: v)
+suma -> (λa: A. match a with A0: 0, A1 b v: (+ v (sumb b)))
+
+run -> (λn: Int.
+  a -> (mka n)
+  s -> (suma a)
+  s)
+
+(run 5)

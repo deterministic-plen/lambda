@@ -1,0 +1,4 @@
+bad → (λa n.
+  b → (arrayi-set a 0 1)
+  (if (== n 0) then (arrayi-get a 0) else (bad b (- n 1))))
+(bad (arrayi 2 0) 3)

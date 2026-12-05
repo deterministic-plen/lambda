@@ -103,6 +103,7 @@ class Case:
 SUSPICIOUS_STDERR = (
     "compiling in dynamic (boxed) mode",
     "blocking stderr",
+    "shadows a built-in primitive",
 )
 
 
@@ -337,12 +338,30 @@ def main(argv=None) -> int:
                     help="show per-case timings for passes too")
     ap.add_argument("--keep", action="store_true",
                     help="keep the temporary build directory")
+    ap.add_argument("--dynamic", action="store_true",
+                    help="compile every case with the boxed --dynamic backend")
+    ap.add_argument("--allow-dynamic", action="store_true",
+                    help="pass --allow-dynamic to non-compile-fail cases")
     args = ap.parse_args(argv)
 
     cases = discover(args.paths)
     if args.filter:
         needle = args.filter.lower()
         cases = [c for c in cases if needle in c.label.lower()]
+    # The whole-suite backend modes are a CI plumbing feature.  `--dynamic`
+    # still type-checks, so it is safe for compile-fail cases too;
+    # `--allow-dynamic` is only a fallback for typeable runtime cases and would
+    # otherwise turn an expected compile failure into a successful boxed build.
+    for case in cases:
+        # Compile-failure expectations are typed-mode diagnostics; forcing the
+        # boxed backend would turn an expected rejection into a successful
+        # fallback build and test nothing about the boxed backend.
+        if (args.dynamic and case.fail_substr is None
+                and "--dynamic" not in case.flags):
+            case.flags.append("--dynamic")
+        if (args.allow_dynamic and case.fail_substr is None
+                and "--allow-dynamic" not in case.flags):
+            case.flags.append("--allow-dynamic")
     if not cases:
         print("no test cases found", file=sys.stderr)
         return 2

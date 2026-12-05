@@ -490,7 +490,13 @@ static void pi_emit_animation_frame(PiVal name, PiVal v, long rows, long cols) {
 /* A1: an unset/empty output directory means "no files", not the filesystem root. */
 static void pi_set_output(const char *dir) {
     g_out = (dir && *dir) ? dir : NULL;
-    if (g_out) PI_MKDIR(dir);
+    if (g_out) {
+        PI_MKDIR(dir);
+    } else {
+        /* A1: no output directory means no artifact files.  Say so instead
+           of silently dropping the report series. */
+        fprintf(stderr, "pi: no output directory set; CSV series not written\n");
+    }
 }
 static void pi_set_schema(unsigned long long hi, unsigned long long lo) {
     g_schema_set = 1;

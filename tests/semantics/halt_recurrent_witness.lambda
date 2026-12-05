@@ -1,0 +1,5 @@
+; PR-9 non-termination witness: the two branches move n in opposite
+; directions, so 0 -> 1 -> 0 is a recurrent state set.  The dead top-level
+; branch keeps the analysis warning while the program itself still exits.
+ping → (λn. if (> n 0) then (ping (- n 1)) else (ping (+ n 1)))
+if (== 0 1) then (ping 0) else 0

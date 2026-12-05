@@ -1,0 +1,4 @@
+; The bound is recomputed from the changing parameter, so it is not stable:
+; claiming a proof from it would be unsound.  Must warn.
+up → (λi. let lim = (+ i 1) in if (< i lim) then (up (+ i 1)) else 0)
+if (== 0 1) then (up 0) else 0

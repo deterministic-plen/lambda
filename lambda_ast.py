@@ -323,14 +323,15 @@ class DataDecl(Node):
     The syntax layer keeps the declaration intact; type algebra/layout and
     code generation consume it in later compiler stages.
     """
-    __slots__ = ("name", "params", "variants")
+    __slots__ = ("name", "params", "variants", "origin")
 
     def __init__(self, name: str, params: List[str], variants: List[DataVariant],
-                 loc: Optional[Loc] = None) -> None:
+                 loc: Optional[Loc] = None, origin: str = "data") -> None:
         super().__init__(loc)
         self.name = name
         self.params = params
         self.variants = variants
+        self.origin = origin
 
     def __repr__(self) -> str:
         return f"DataDecl({self.name!r}, {self.params!r}, {self.variants!r})"

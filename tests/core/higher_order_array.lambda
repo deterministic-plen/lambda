@@ -1,0 +1,4 @@
+﻿inc → (λx: Int. (+ x 1))
+arr → (array-of [inc])
+g → (array-get arr 0)
+(g 41)

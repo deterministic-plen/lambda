@@ -1,0 +1,2 @@
+﻿downneg → (λn. if (== n 0) then 0 else (downneg (- n 1)))
+if (== 0 1) then (downneg -1) else 0

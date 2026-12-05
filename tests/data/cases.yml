@@ -32,6 +32,26 @@ cases:
   stdout: '4
 
     '
+- name: adt_rc_loop
+  stdout: '109900
+
+    '
+- name: adt_rc_share
+  stdout: 'true
+
+    '
+- name: adt_rc_global_shared
+  stdout: 'true
+
+    '
+- name: adt_rc_wide
+  stdout: 'true
+
+    '
+- name: adt_rc_cross
+  stdout: '10
+
+    '
 
 - name: generic_annotation
   stdout: '5
@@ -44,3 +64,48 @@ cases:
   stdout: '7
 
     '
+
+- name: generic_unbox_int
+  stdout: '3
+
+    '
+- name: generic_unbox_string
+  stdout: 's
+
+    '
+- name: generic_unbox_function
+  stdout: '[1, 2]
+
+    '
+- name: generic_mixed_match_rejected
+  compile_fail: mix constructors
+
+- name: function_field
+  stdout: '42
+
+    '
+
+- name: higher_order_unknown_flow
+  stdout: '42
+
+    '
+
+- name: f6_print_box
+  stdout: |
+    Box
+    3
+
+- name: f6_println_box
+  stdout: |
+    Box
+    3
+
+- name: f6_print_tree
+  stdout: |
+    Node
+    1
+    Node
+    2
+    Leaf
+    Leaf
+    Leaf

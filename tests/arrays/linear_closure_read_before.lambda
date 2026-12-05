@@ -1,0 +1,6 @@
+ok → (λa.
+  read → (λi. (arrayi-get a i))
+  x → (read 0)
+  b → (arrayi-set a 0 7)
+  (arrayi-get b 1))
+(ok (arrayi 2 0))

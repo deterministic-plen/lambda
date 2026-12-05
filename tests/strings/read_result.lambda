@@ -1,0 +1,13 @@
+﻿include "read-result.lambda"
+
+status → (λr: ReadResult<Int>.
+  match r
+    ReadOk v → v
+  | ReadEof → -1
+  | ReadErr c → -2)
+
+s → "Aé"
+[(status (read-byte s 0)), (status (read-byte s 1)),
+ (status (read-byte s 99)), (status (read-byte s -1)),
+ (status (read-codepoint s 0)), (status (read-codepoint s 1)),
+ (status (read-codepoint s 99))]

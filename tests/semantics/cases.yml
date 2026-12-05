@@ -77,7 +77,7 @@ cases:
 
     '
 - name: char_match
-  stdout: '[1, 2, 0]
+  stdout: '[1, 2, 0, 3]
 
     '
 
@@ -110,3 +110,92 @@ cases:
 
 - name: world_capture_rejected
   compile_fail: a world parameter cannot be captured by a nested lambda
+
+- name: halt_wrong_direction
+  stdout: '0
+
+    '
+  stderr_contains: may not halt
+- name: halt_negative_countdown
+  stdout: '0
+
+    '
+  stderr_contains: may not halt
+- name: halt_index
+  stdout: '0
+
+    '
+- name: halt_pointer_lower
+  stdout: '0
+
+    '
+- name: halt_counter_inclusive
+  stdout: '0
+
+    '
+- name: halt_match_literal
+  stdout: '0
+
+    '
+- name: halt_match_infeasible
+  stdout: '0
+
+    '
+- name: halt_match_default
+  stdout: '0
+
+    '
+  stderr_contains: may not halt
+- name: halt_match_tail
+  stdout: '1
+
+    '
+- name: halt_unstable_bound
+  stdout: '0
+
+    '
+  stderr_contains: may not halt
+- name: halt_cycle
+  stdout: '0
+
+    '
+  stderr_contains: may not halt
+
+- name: char_boundary_no_eof
+  compile_fail: must handle end-of-string explicitly
+- name: char_boundary_no_default
+  compile_fail: needs a default
+
+- name: halt_structural_list
+  stdout: '2
+
+    '
+
+- name: halt_mutual_structural
+  stdout: '0
+
+    '
+- name: halt_mutual_cycle
+  stdout: '0
+
+    '
+  stderr_contains: may not halt
+
+- name: halt_mutual_multiarg
+  stdout: '0
+
+    '
+
+- name: halt_permuting
+  stdout: '0
+
+    '
+- name: halt_summary_reader
+  stdout: '2
+
+    '
+- name: halt_recurrent_witness
+  stdout: '0
+
+    '
+  stderr_contains: recurrent state

@@ -1,0 +1,52 @@
+﻿; ReadResult -- boundary-aware reading helpers.
+;
+; Low-level sentinel primitives (`str-byte-at`, `str-codepoint-at`) remain
+; available, but readers that must confront EOF should return these values.
+include "io.lambda"
+
+data ReadResult<X> = ReadOk (value: X) | ReadEof | ReadErr (code: Int)
+
+data Line = Line (text: String, next: Int)
+
+
+read-byte → (λs: String i: Int.
+  if (< i 0) then ReadEof
+  else if (>= i (str-byte-length s)) then ReadEof
+  else (ReadOk (str-byte-at s i)))
+
+read-codepoint → (λs: String i: Int.
+  if (< i 0) then ReadEof
+  else if (>= i (str-codepoint-length s)) then ReadEof
+  else code → (str-codepoint-at s i)
+       if (< code 0) then (ReadErr code) else (ReadOk code))
+
+read-file-result → (λpath: String.
+  match (read-file-io path)
+    Ok content → (ReadOk content)
+  | Err code → (ReadErr code))
+
+; Existence probe via the existing regular-file reader.  This reads the file
+; when it exists; use read-file-result when the contents are needed.
+file-exists? → (λpath: String.
+  match (read-file-io path)
+    Ok _ → true
+  | Err _ → false)
+
+; Read one line starting at byte index i.  The returned text excludes the
+; newline; `next` is the index after it (or the string length at EOF).
+; Uses arrayb/arrayb->str rather than a new substring primitive.
+read-line-result → (λs: String i: Int.
+  n → (str-byte-length s)
+  if (>= i n) then ReadEof
+  else
+    copy → (λsrc: String src_i: Int dst: ArrayB j: Int stop: Int.
+      if (>= src_i stop) then dst
+      else (copy src (+ src_i 1)
+                   (arrayb-set dst j (str-byte-at src src_i))
+                   (+ j 1) stop))
+    scan → (λk: Int.
+      if (>= k n) then (ReadOk (Line (arrayb->str (copy s i (arrayb (- n i) 0) 0 n)) n))
+      else if (== (str-byte-at s k) 10) then
+             (ReadOk (Line (arrayb->str (copy s i (arrayb (- k i) 0) 0 k)) (+ k 1)))
+      else (scan (+ k 1)))
+    (scan i))

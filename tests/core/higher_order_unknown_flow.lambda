@@ -1,0 +1,5 @@
+﻿twice → (λf x. (f (f x)))
+inc → (λx: Int. (+ x 1))
+arr → (array-of [inc])
+getf → (array-get arr 0)
+(twice getf 40)

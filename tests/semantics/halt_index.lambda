@@ -1,0 +1,2 @@
+﻿index-loop → (λi lim. if (< i lim) then (index-loop (+ i 1) lim) else 0)
+(index-loop 0 10)

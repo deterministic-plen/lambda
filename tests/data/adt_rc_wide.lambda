@@ -1,0 +1,14 @@
+﻿data Tree = Leaf | Node (value: Int, left: Tree, right: Tree)
+
+build → (λn: Int.
+  if (<= n 0) then Leaf
+  else l → (/ (- n 1) 2) r → (- (- n 1) l) (Node n (build l) (build r)))
+
+tsum → (λt: Tree. match t with Leaf: 0, Node v l r: (+ v (+ (tsum l) (tsum r))))
+
+run → (λn: Int.
+  t → (build n)
+  s → (tsum t)
+  (== s s))
+
+(run 200000)

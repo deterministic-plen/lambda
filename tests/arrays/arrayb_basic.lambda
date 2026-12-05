@@ -3,10 +3,10 @@ fill → (λa i.
   then a
   else (fill (arrayb-set a i i) (+ i 1)))
 
-sum → (λa i acc.
+local_sum → (λa i acc.
   if (>= i 256)
   then acc
-  else (sum a (+ i 1) (+ acc (arrayb-get a i))))
+  else (local_sum a (+ i 1) (+ acc (arrayb-get a i))))
 
 a → (fill (arrayb 256 0) 0)
-(sum a 0 0)
+(local_sum a 0 0)

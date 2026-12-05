@@ -1,0 +1,7 @@
+; The guard sends p further away from the exit after it fails, so the
+; definition only terminates under the precondition `p <= 4`.  This call
+; passes 6, outside that precondition: the call site is the non-termination
+; witness the warning must name (the call itself is dead code so the test
+; program still runs).
+g → (λp. if (< p 5) then 0 else (g (+ p 1)))
+if (== 0 1) then (g 6) else 0

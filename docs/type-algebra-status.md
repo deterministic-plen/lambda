@@ -26,7 +26,7 @@ intentionally deferred.
   - CSR child lists for arena-ADT list fields;
   - boxed fallback for string/function/other boxed fields;
   - constructor generation, exhaustive matching, and RC/leak cleanup;
-  - arena rows are freed at program exit.
+  - arena rows are reference-counted and recycled through a per-arena free list for the conservative owned/local subset; the rest are freed at program exit.  See `docs/arena-performance.md`.
 
 - **Tests**
   - the full Lambda compile/run/leak suite (`python run_tests.py`); run

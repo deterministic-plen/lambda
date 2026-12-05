@@ -1,0 +1,4 @@
+; A literal match arm is an equality path: inside it `n == 1`, so the arm's
+; recursive call from `1` to `0` strictly decreases a bounded rank.
+just-one → (λn. match n 1 → (just-one (- n 1)) | _ → 0)
+(just-one 1)

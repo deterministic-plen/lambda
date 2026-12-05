@@ -1,0 +1,4 @@
+; An inclusive index loop (`i <= limit`) is still a counter loop: the rank
+; `limit - i` approaches zero and the recursion is proved.
+up → (λi lim. if (<= i lim) then (up (+ i 1) lim) else 0)
+(up 0 100)

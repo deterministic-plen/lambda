@@ -1,0 +1,4 @@
+﻿data F = F (f: Int -> Int)
+inc → (λx. (+ x 1))
+applyF → (λv. (match v with F g → (g 41)))
+(applyF (F inc))

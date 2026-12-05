@@ -59,3 +59,26 @@ def test_non_tail_if_uses_phi_not_alloca_merge(tmp_path: Path) -> None:
     assert " = phi i64 " in text
     # The only remaining alloca should be the parameter spill, not a merge slot.
     assert text.count(" = alloca ") <= 1
+
+
+def test_pruner_roots_llvm_used_and_type_dependencies() -> None:
+    from compiler import _prune_unused_declarations
+
+    module = """\
+%Inner = type { i64 }
+%Outer = type { %Inner }
+@keep = internal global i64 1
+@llvm.used = appending global [1 x i8*] [i8* bitcast (i32 ()* @anchored to i8*)], section "llvm.metadata"
+define internal i32 @anchored() {
+entry:
+  ret i32 7
+}
+define i32 @main() {
+entry:
+  %x = alloca %Outer
+  ret i32 0
+}
+"""
+    out = _prune_unused_declarations(module)
+    assert "%Inner" in out and "%Outer" in out
+    assert "anchored" in out

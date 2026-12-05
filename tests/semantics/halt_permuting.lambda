@@ -1,0 +1,10 @@
+; PR-8 size-change graphs: f and g permute their two Tree arguments around a
+; strict pattern subterm.  No single rank parameter decreases on every call,
+; but over the two-call cycle the composed size-change graph has a strict
+; self-edge, so the SCC terminates.
+data Tree = Leaf | Node (v: Int, left: Tree, right: Tree)
+
+f → (λt: Tree u: Tree. match t Leaf: 0 | Node v l r: (g u l))
+g → (λt: Tree u: Tree. match t Leaf: 0 | Node v l r: (f r u))
+
+(f (Node 1 (Node 2 Leaf Leaf) Leaf) Leaf)

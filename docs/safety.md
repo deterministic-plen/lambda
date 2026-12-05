@@ -68,11 +68,13 @@ they stood after the generic-array, matrix, and worker-shim work.
   use-after-consume, but two handles derived from one array alias each other and
   are not diagnosed.  This is memory-safe (the compiler retains correctly) but
   can produce surprising values; use `arrayf-clone` for independence.
-- **`data` values live in process-lifetime arenas** (PR F2/F3).  Rows are not
-  reclaimed during execution and the allocation statistics (`live=`) do not
-  count arena rows, so a long loop that builds and drops `data` values grows
-  memory until the arena limit.  `data` values also cannot be constructed inside
-  `pmap` (the arenas are not thread-safe).
+- **`data` values use reference-counted arenas** (PR F2/F3/PR-17).  Rows carry
+  refcounts and are recycled through a per-arena free list for the
+  conservative owned/local subset (generated iterative destructors).  Shared,
+  escaped, list/boxed-field and some accumulator graphs still leak (safe but
+  unreclaimed) and fall back to `LAMBDA_ARENA_MAX_ROWS`; `pmap` still rejects
+  arena allocation in workers.  Detailed limits are in
+  `docs/arena-performance.md`.
 - `Array<T>` for float products is a **representation convention**: the
   underlying type remains `ArrayF`, so `Array<Complex>` and `Array<Vec3>` are
   not nominally distinct at runtime.  Use the width-aware `lib/field.lambda`

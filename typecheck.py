@@ -464,6 +464,19 @@ def parse_type_annotation(text: str, loc=None,
                           known_adts: Optional[Dict[str, "TAdt"]] = None,
                           known_params: Optional[object] = None) -> Type:
     text = text.strip()
+    # Function types are right-associative and may appear in data/record field
+    # annotations and lambda parameter annotations.
+    depth = 0
+    for i in range(len(text) - 1):
+        ch = text[i]
+        if ch in "<([": depth += 1
+        elif ch in ">)]": depth -= 1
+        elif depth == 0 and text.startswith("->", i):
+            left = parse_type_annotation(text[:i], loc, known_enums, known_records,
+                                         known_adts, known_params)
+            right = parse_type_annotation(text[i+2:], loc, known_enums,
+                                          known_records, known_adts, known_params)
+            return TFun(left, right)
     if text.startswith("[") and text.endswith("]"):
         return TList(parse_type_annotation(text[1:-1], loc, known_enums,
                                            known_records, known_adts, known_params))
@@ -1426,6 +1439,44 @@ class Inferencer:
         if isinstance(node, Match):
             subject_t = self.infer(node.subject, env)
             pr = prune(subject_t)
+            if not isinstance(pr, TAdt):
+                # An unannotated accessor such as `λb. match b with Box v → v`
+                # leaves the subject type unresolved.  If every non-default
+                # pattern names a constructor of one data type, that type is
+                # the only possible subject; instantiate it with fresh type
+                # variables and unify.  This is still an inference, not a
+                # default: constructors from two different data types remain
+                # an error.
+                pattern_names = [pat for pat, _arm in node.arms
+                                 if pat not in ("_", "default")]
+                owners = []
+                for pat in pattern_names:
+                    found = [schema for schema in self.adt_schemas.values()
+                             if schema.variant(pat) is not None]
+                    if len(found) > 1:
+                        raise TypeError_(
+                            f"match constructor '{pat}' is ambiguous between "
+                            f"data types {', '.join(sorted(t.name for t in found))}; "
+                            f"annotate the match subject", node.subject.loc)
+                    if found:
+                        owners.append(found[0])
+                if owners:
+                    owner = owners[0]
+                    for other in owners[1:]:
+                        if other is not owner:
+                            raise TypeError_(
+                                "match patterns mix constructors from data "
+                                f"{owner.name} and {other.name}; annotate the "
+                                "match subject", node.subject.loc)
+                    inst = instantiate_adt(
+                        owner, tuple(TVar() for _ in owner.params))
+                    try:
+                        unify(pr, inst)
+                    except UnifyError:
+                        raise TypeError_(
+                            f"match subject must be data {owner.name}, got "
+                            f"{show_type(pr)}", node.subject.loc) from None
+                    pr = prune(pr)
             if isinstance(pr, TAdt):
                 by_name = {}
                 for variant, tag, _schema_fields in pr.variants:
@@ -1742,7 +1793,10 @@ class Inferencer:
                 gen_env[d.binding.uid] = scheme
                 env[d.binding.uid] = scheme
 
-        self._pin_annotated_params(block, gen_env)
+        # Data-type parameters in annotations (``λb: Box<X>``) are fresh
+        # variables per function and must generalize normally; an earlier pass
+        # pinned every annotated free variable, which made a reusable generic
+        # accessor monomorphic after its first use.
         return self.infer(block.body, gen_env)
 
     def _pin_annotated_params(self, block: Block,

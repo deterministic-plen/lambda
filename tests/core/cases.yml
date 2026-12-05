@@ -80,3 +80,28 @@ cases:
     '
   flags:
   - --dynamic
+
+- name: higher_order_named
+  stdout: '[42, 41, 42, 43]
+
+    '
+
+- name: higher_order_return
+  stdout: '[42, 14, 42]
+
+    '
+
+- name: higher_order_annotation
+  stdout: '42
+
+    '
+
+- name: higher_order_array
+  stdout: '42
+
+    '
+
+- name: higher_order_unknown_flow
+  stdout: '42
+
+    '

@@ -1,0 +1,4 @@
+﻿include "read-result.lambda"
+
+match (read-byte "A" 0)
+  ReadOk v → v

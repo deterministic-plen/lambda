@@ -80,6 +80,9 @@ jobs:
         working-directory: Pi
         run: python -m pytest tests -q
 
+      - name: Pi C++ example checks
+        run: python Pi/tools/check_cpp_examples.py
+
       - name: Cache ownership regression (root path)
         run: python -m pytest tests/test_cache.py::test_cache_root_refuses_foreign_owner -q
 
@@ -124,3 +127,168 @@ jobs:
 
       - name: Compile and run a regression subset under Valgrind
         run: bash .github/scripts/valgrind_smoke.sh
+
+
+  # --- Mission PR-13 hardening jobs -----------------------------------
+  dynamic-suite:
+    name: Dynamic/boxed suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip pyyaml
+      - run: python -u run_tests.py --dynamic | tee dynamic_output.txt
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dynamic-suite-output
+          path: dynamic_output.txt
+
+  atomic-rc:
+    name: Atomic-RC parallel suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip pyyaml
+      - run: bash .github/scripts/atomic_smoke.sh
+
+  rawloop:
+    name: Raw-loop array suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip pyyaml
+      - run: bash .github/scripts/rawloop_smoke.sh
+
+  ubsan:
+    name: Runtime UBSan subset
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip pyyaml
+      - run: bash .github/scripts/ubsan_smoke.sh
+
+  halting-mutants:
+    name: Halting mutant check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip pyyaml
+      - run: bash .github/scripts/halting_mutants.sh
+
+
+  string-benchmark:
+    name: String index benchmark (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip pyyaml
+      - run: python tools/bench_string_index.py
+
+
+  explicit-rc:
+    name: Explicit dup/drop RC subset
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip pyyaml
+      - run: bash .github/scripts/explicit_rc_smoke.sh
+
+
+  hof-differential:
+    name: HOF defunctionalization differential
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip
+      - run: python tools/hof_differential.py
+
+
+  explicit-rc-valgrind:
+    name: Explicit dup/drop Valgrind
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      - run: bash .github/scripts/valgrind_explicit_rc.sh
+
+
+  rc-verifier:
+    name: Explicit-RC IR verifier
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip pytest
+      - run: bash .github/scripts/rc_verify.sh
+      - run: python -m pytest tests/test_rc_verifier.py -q
+
+
+  halting-audit:
+    name: Halting warning audit (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip pyyaml
+      - run: python tools/halting_audit.py
+
+
+  arena-benchmark:
+    name: Arena allocation benchmark (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip pyyaml
+      - run: python tools/bench_arena.py
+      - run: python tools/bench_arena_scope.py
+      - run: python tools/bench_arena_rc.py
+
+
+  arena-reclaim:
+    name: Arena RC/free-list and scoped reclamation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip pytest pyyaml
+      - run: bash .github/scripts/arena_reclaim_smoke.sh

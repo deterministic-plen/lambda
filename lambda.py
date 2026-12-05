@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import os
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -59,9 +60,10 @@ def _runtime_object(workdir: str, clang: str, atomic_rc: bool = False) -> str:
     """
 
     variant = "atomic" if atomic_rc else "plain"
+    extra_cflags = shlex.split(os.environ.get("LAMBDA_CFLAGS", ""))
     key = hashlib.sha256(
         (RUNTIME_C + RUNTIME_EXTRA_C + "\x00" + variant + "\x00" + clang + "\x00"
-         + sys.platform).encode("utf-8")).hexdigest()[:32]
+         + sys.platform + "\x00" + " ".join(extra_cflags)).encode("utf-8")).hexdigest()[:32]
     cache = _cache_dir()
     obj = os.path.join(cache, f"runtime-{key}.o") if cache else None
     if obj and os.path.isfile(obj):
@@ -71,7 +73,7 @@ def _runtime_object(workdir: str, clang: str, atomic_rc: bool = False) -> str:
         f.write(RUNTIME_C)
         f.write("\n")
         f.write(RUNTIME_EXTRA_C)
-    cmd = [clang, "-O3", "-Wno-override-module"]
+    cmd = [clang, "-O3", "-Wno-override-module"] + extra_cflags
     if atomic_rc:
         cmd.append("-DLAMBDA_ATOMIC_RC=1")
     if os.name != "nt":
@@ -129,7 +131,7 @@ def build(input_file: str, output: str, *, dynamic: bool = False,
           dump_ir: bool = False, allow_input: bool = False,
           warn_infix: bool = True, allow_data: bool = False,
           search_paths=None, exit_code: bool = False, status=None,
-          halt_warnings: bool = True) -> str:
+          halt_warnings: bool = True, explain_halting: bool = False) -> str:
     if not os.path.exists(input_file):
         raise CompileError(f"file '{input_file}' not found")
 
@@ -180,13 +182,15 @@ def build(input_file: str, output: str, *, dynamic: bool = False,
 
     # Optional, warning-only termination analysis (a bounded, strictly
     # decreasing rank variable).  It never rejects a program.
-    semantics.check_halting(program, input_file, enabled=halt_warnings)
+    semantics.check_halting(program, input_file, enabled=halt_warnings,
+                           explain=explain_halting)
 
     # Infer non-consuming parameters for functions whose parameters never
     # escape.  Explicit & annotations are preserved; `: linear` opts out.
     if not is_dynamic:
         semantics.check_world_linearity(program)
         semantics.infer_borrows(program)
+        semantics.check_linearity(program)
 
     compiler = Compiler(dynamic=is_dynamic, use_musttail=use_musttail, debug=debug,
                         lambda_purity=lambda_purity, allow_input=allow_input,
@@ -248,8 +252,9 @@ def _link_command(clang: str, ir_file: str, runtime_obj: str, exe: str):
     driver and fall back to the default linker; ``build`` also retries without
     the flag if the probe was optimistic.
     """
-    cmd = [clang, "-O3", "-Wno-override-module", ir_file, runtime_obj,
-           "-o", exe]
+    cmd = ([clang, "-O3", "-Wno-override-module"]
+           + shlex.split(os.environ.get("LAMBDA_CFLAGS", ""))
+           + [ir_file, runtime_obj, "-o", exe])
     if any(shutil.which(n) for n in ("lld-link", "ld.lld", "lld")):
         cmd.insert(2, "-fuse-ld=lld")
     if os.name != "nt":
@@ -341,6 +346,8 @@ def _main(argv=None) -> int:
     ap.add_argument("--no-halt-warnings", action="store_false",
                     dest="halt_warnings", default=True,
                     help="Suppress the may-not-halt recursion warnings")
+    ap.add_argument("--explain-halting", action="store_true",
+                    help="print the parameter/rank used by each halting proof")
     ap.add_argument("--no-warn-infix", action="store_false",
                     dest="warn_infix", default=True,
                     help="Suppress the likely-infix warning for z == 1-style applications")
@@ -382,6 +389,7 @@ def _main(argv=None) -> int:
             exit_code=args.exit_code,
             status=status,
             halt_warnings=args.halt_warnings,
+            explain_halting=args.explain_halting,
         )
     except RecursionError:
         print(

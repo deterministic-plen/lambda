@@ -1,0 +1,6 @@
+apply1 → (λf. (f 0))
+bad → (λa.
+  read → (λi. (arrayi-get a i))
+  b → (arrayi-set a 0 7)
+  (apply1 read))
+(bad (arrayi 2 0))

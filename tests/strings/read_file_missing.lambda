@@ -1,0 +1,6 @@
+﻿include "read-result.lambda"
+
+match (read-file-result "no-such-lambda-file")
+  ReadOk _ → 1
+| ReadEof → 2
+| ReadErr _ → 3

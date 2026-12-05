@@ -1,12 +1,12 @@
 ﻿data Rose = Rose (value: Int, children: [Rose])
 
-sum-list → (λcs: [Rose].
-  if (empty? cs) then 0 else (+ (sum (head cs)) (sum-list (tail cs))))
+local_sum-list → (λcs: [Rose].
+  if (empty? cs) then 0 else (+ (local_sum (head cs)) (local_sum-list (tail cs))))
 
-sum → (λr: Rose.
+local_sum → (λr: Rose.
   match r with
-    Rose v cs: (+ v (sum-list cs)))
+    Rose v cs: (+ v (local_sum-list cs)))
 
 leaf → (Rose 1 nil)
 r → (Rose 2 (cons leaf (cons leaf nil)))
-(sum r)
+(local_sum r)

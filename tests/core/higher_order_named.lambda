@@ -1,0 +1,7 @@
+﻿; PR-1 R1: named function arguments through higher-order calls.
+twice → (λf x. (f (f x)))
+inc → (λx. (+ x 1))
+apply → (λf x. (f x))
+ap → (λf. (λx. (f x)))
+app → (λl f. (f l))
+[(twice inc 40), (apply inc 40), ((ap inc) 41), (app 42 inc)]

@@ -1,0 +1,5 @@
+﻿twice → (λf x. (f (f x)))
+inc → (λx. (+ x 1))
+id → (λf. f)
+twice2 → (twice (twice inc))
+[(twice inc 40), (twice2 10), ((id inc) 41)]

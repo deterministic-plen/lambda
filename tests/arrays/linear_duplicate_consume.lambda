@@ -1,0 +1,3 @@
+﻿h → (λx y. (arrayi-get (arrayi-set x 0 1) 0))
+f → (λa. (h a a))
+(f (arrayi 2 0))

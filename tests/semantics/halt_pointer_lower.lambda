@@ -1,0 +1,5 @@
+; A pointer walking down to a stable, non-constant lower bound: `lo` is not a
+; constant, but the call passes it unchanged, so `pt - lo` is a well-founded
+; rank and the recursion is proved.
+down → (λpt lo. if (> pt lo) then (down (- pt 1) lo) else 0)
+(down 10 0)
