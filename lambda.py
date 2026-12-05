@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from typing import Optional
 
 import analysis
 from analysis import (
@@ -22,7 +23,6 @@ from lambda_ast import Lam, walk
 from loader import load_program
 from resolve import Resolver
 from runtime import RUNTIME_C
-from runtime_ext import RUNTIME_EXTRA_C
 import semantics
 import type_algebra
 import typecheck
@@ -60,9 +60,11 @@ def _runtime_object(workdir: str, clang: str, atomic_rc: bool = False) -> str:
     """
 
     variant = "atomic" if atomic_rc else "plain"
+    gpu_enabled = os.environ.get("LAMBDA_ENABLE_EXPERIMENTAL_GPU") == "1"
     extra_cflags = shlex.split(os.environ.get("LAMBDA_CFLAGS", ""))
     key = hashlib.sha256(
-        (RUNTIME_C + RUNTIME_EXTRA_C + "\x00" + variant + "\x00" + clang + "\x00"
+        (RUNTIME_C + "\x00" + variant + "\x00"
+         + ("gpu" if gpu_enabled else "cpu") + "\x00" + clang + "\x00"
          + sys.platform + "\x00" + " ".join(extra_cflags)).encode("utf-8")).hexdigest()[:32]
     cache = _cache_dir()
     obj = os.path.join(cache, f"runtime-{key}.o") if cache else None
@@ -71,11 +73,11 @@ def _runtime_object(workdir: str, clang: str, atomic_rc: bool = False) -> str:
     src = os.path.join(workdir, f"runtime-{variant}.c")
     with open(src, "w", encoding="utf-8") as f:
         f.write(RUNTIME_C)
-        f.write("\n")
-        f.write(RUNTIME_EXTRA_C)
     cmd = [clang, "-O3", "-Wno-override-module"] + extra_cflags
     if atomic_rc:
         cmd.append("-DLAMBDA_ATOMIC_RC=1")
+    if gpu_enabled:
+        cmd.append("-DLAMBDA_ENABLE_EXPERIMENTAL_GPU=1")
     if os.name != "nt":
         cmd.append("-pthread")
     tmp_obj = None

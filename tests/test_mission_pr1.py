@@ -1,4 +1,4 @@
-﻿"""Mission PR-1 regressions: named HOF arguments and SIGSEGV classification."""
+"""Mission PR-1 regressions: named HOF arguments and SIGSEGV classification."""
 from __future__ import annotations
 
 import os

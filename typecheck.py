@@ -17,7 +17,8 @@ from __future__ import annotations
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from lambda_ast import (
-    App, Binding, Block, Borrow, Def, EnumLit, If, Lam, Lit, Match, Node, PRIM,
+    App, Binding, Block, Borrow, Def, EnumLit, If, Lam, ListLit, Lit, Match,
+    Node, PRIM,
     DataCtor, RecordField, RecordLit, SumLit, Var, walk,
 )
 from errors import TypeError_
@@ -1316,6 +1317,20 @@ class Inferencer:
         if isinstance(node, EnumLit):
             return TEnum(node.enum_name)
 
+        if isinstance(node, ListLit):
+            if not node.elements:
+                return TList(TVar())
+            elem_t = self.infer(node.elements[0], env)
+            for el in node.elements[1:]:
+                t = self.infer(el, env)
+                try:
+                    unify(elem_t, t)
+                except UnifyError as exc:
+                    raise TypeError_(
+                        f"list literal elements must have one type: {exc.message}",
+                        el.loc) from None
+            return TList(elem_t)
+
         if isinstance(node, Lit):
             if isinstance(node.value, bool):
                 return TBOOL
@@ -1798,28 +1813,6 @@ class Inferencer:
         # pinned every annotated free variable, which made a reusable generic
         # accessor monomorphic after its first use.
         return self.infer(block.body, gen_env)
-
-    def _pin_annotated_params(self, block: Block,
-                              env: Dict[int, TScheme]) -> None:
-        # Function parameters whose types came from source annotations must
-        # keep those types at every call site.  The annotation is stored on the
-        # Lam node, not inside the TFun type, so generalizing the lambda's type
-        # would hand callers a fresh variable for e.g. `λ&a: ArrayB`.  Pin the
-        # annotated parameters by removing their variables from the scheme's
-        # quantified set.
-        for d in block.defs:
-            lam = d.value if isinstance(d.value, Lam) else None
-            if lam is None or d.binding is None or d.binding.scheme is None:
-                continue
-            annotated = [v for a, v in zip(
-                lam.param_annotations, getattr(lam, "param_types", [])) if a]
-            if not annotated:
-                continue
-            pinned = set()
-            for v in annotated:
-                pinned |= free_type_vars(prune(v))
-            d.binding.scheme.quantified = d.binding.scheme.quantified - pinned
-            env[d.binding.uid] = d.binding.scheme
 
 
 def infer_program(program: Node) -> Type:

@@ -1,4 +1,4 @@
-﻿"""Benchmark the arena-allocation fast path on a 1M-node data tree."""
+"""Benchmark the arena-allocation fast path on a 1M-node data tree."""
 from __future__ import annotations
 
 import os

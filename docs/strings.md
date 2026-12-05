@@ -164,6 +164,13 @@ a string is not needed, and `str-byte-at`/`str-utf8-at` retain their existing
 O(1) behavior.  The first character access on a very large string still pays
 its one-time O(n) scan.
 
+**Ratified design decision (T1.5):** the lazy codepoint index is the permanent
+design.  It provides O(1) amortized random access and O(1) repeated
+`str-codepoint-length`, preserves O(1) byte access and the UTF-8 wire format,
+and avoids a second string representation.  Width-class (UCS-1/2/4) storage is
+not planned.  The cost model is: first character access O(n), subsequent
+indexed reads/length O(1), byte reads O(1).
+
 
 ## Boundary-aware character matching
 

@@ -76,3 +76,8 @@ cases:
   stdout: '["3", "5", "-1", "ab", "cd"]
 
     '
+
+- name: str_int_result
+  stdout: '["0", "0", "42", "-42", "9223372036854775807", "-9223372036854775808", "overflow", "overflow", "invalid", "invalid", "invalid", "invalid"]
+
+    '

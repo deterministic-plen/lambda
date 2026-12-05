@@ -1,10 +1,14 @@
 # Safety and security audit
 
-Status: last full review 2026-11-14, before the `PR.md` fix cycle.  The current
-fix status for every item mentioned here is tracked in
-[`PR-COMPLIANCE.md`](PR-COMPLIANCE.md).  Re-verify the "review claim" bullets
-against the code after the PR lands; several were found to be inaccurate by that
-review (marked below).
+Status: the full review was 2026-11-14, before the `PR.md` fix cycle, and the
+residual-risk rows below have been updated as fixes landed (for example the
+arena rows).  The authoritative current project status is
+[`STATUS.md`](STATUS.md) / [`MISSION-STATUS.md`](MISSION-STATUS.md); the
+historical per-finding tracker is archived at
+[`archive/PR-COMPLIANCE.md`](archive/PR-COMPLIANCE.md), and the original review
+at [`archive/SECURITY_REVIEW.md`](archive/SECURITY_REVIEW.md).  Re-verify the
+"review claim" bullets against the code after the PR lands; several were found
+to be inaccurate by that review (marked below).
 
 This audit covers the Lambda compiler/runtime and the Pi C++/worker frontend as
 they stood after the generic-array, matrix, and worker-shim work.
@@ -74,7 +78,8 @@ they stood after the generic-array, matrix, and worker-shim work.
   escaped, list/boxed-field and some accumulator graphs still leak (safe but
   unreclaimed) and fall back to `LAMBDA_ARENA_MAX_ROWS`; `pmap` still rejects
   arena allocation in workers.  Detailed limits are in
-  `docs/arena-performance.md`.
+  [`arena-performance.md`](arena-performance.md) and
+  [`P2-DEFERRED.md`](P2-DEFERRED.md).
 - `Array<T>` for float products is a **representation convention**: the
   underlying type remains `ArrayF`, so `Array<Complex>` and `Array<Vec3>` are
   not nominally distinct at runtime.  Use the width-aware `lib/field.lambda`

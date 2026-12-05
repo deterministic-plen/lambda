@@ -253,6 +253,10 @@ struct V {
     std::shared_ptr<SystemVal> sys;
     std::shared_ptr<Instance> inst;
     std::string field;
+    /* T1.4/Decision 5: monotonic restart epoch the frame was produced in.
+       Only ring-channel payloads set it; it lets a replay tell its own stale
+       frames apart from live neighbour data. */
+    uint64_t frame_epoch = 0;
     V() = default;
     explicit V(double d) : kind(NUM), num(d) {}
     explicit V(std::string s) : kind(STR), str(std::move(s)) {}
@@ -336,8 +340,11 @@ struct Worker {
     std::string name, exe;
     uint64_t schema_hi = 0, schema_lo = 0;
     bool gpu = false;
-    bool alive = true;
+    std::atomic<bool> alive{true};
     std::mutex io_mu;
+    /* T1.4: guards handle/pid teardown so a cancelled branch and the close
+       path can both reap the same worker without double-closing handles. */
+    std::mutex life_mu;
 };
 #else
 struct Worker {
@@ -346,8 +353,9 @@ struct Worker {
     std::string name, exe;
     uint64_t schema_hi = 0, schema_lo = 0;
     bool gpu = false;
-    bool alive = true;
+    std::atomic<bool> alive{true};
     std::mutex io_mu;
+    std::mutex life_mu;
 };
 #endif
 
@@ -391,8 +399,13 @@ static void write_all(Worker *w, const std::string &s, CancelToken *cancel = nul
         if (cancel_requested(cancel)) worker_cancelled(w, cancel);
         DWORD n = 0;
         DWORD chunk = (DWORD)std::min<size_t>(s.size() - off, 1u << 20);
-        if (!WriteFile(w->in, s.data() + off, chunk, &n, nullptr) || !n)
+        if (!WriteFile(w->in, s.data() + off, chunk, &n, nullptr) || !n) {
+            /* The supervisor may have aborted this synchronous write with
+               CancelSynchronousIo because the branch's deadline expired; report
+               it as cancellation (and kill/reap the worker) when so. */
+            if (cancel_requested(cancel)) worker_cancelled(w, cancel);
             worker_died(w, "worker write");
+        }
         off += n;
     }
 #else
@@ -403,12 +416,16 @@ static void write_all(Worker *w, const std::string &s, CancelToken *cancel = nul
         int r = ::poll(&pfd, 1, 50);
         if (r < 0) {
             if (errno == EINTR) continue;
+            if (cancel_requested(cancel)) worker_cancelled(w, cancel);
             worker_died(w, "worker write");
         }
         if (r == 0) continue;
         ssize_t n = ::write(w->in, s.data() + off, s.size() - off);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (n <= 0) worker_died(w, "worker write");
+        if (n <= 0) {
+            if (cancel_requested(cancel)) worker_cancelled(w, cancel);
+            worker_died(w, "worker write");
+        }
         off += (size_t)n;
     }
 #endif
@@ -424,12 +441,15 @@ static void read_all(Worker *w, void *buf, size_t n, CancelToken *cancel = nullp
             if (avail) {
                 DWORD got = 0;
                 DWORD chunk = (DWORD)std::min<size_t>(n, avail);
-                if (!ReadFile(w->out, p, chunk, &got, nullptr) || !got)
+                if (!ReadFile(w->out, p, chunk, &got, nullptr) || !got) {
+                    if (cancel_requested(cancel)) worker_cancelled(w, cancel);
                     worker_died(w, "worker read");
+                }
                 p += got; n -= got;
                 continue;
             }
         } else {
+            if (cancel_requested(cancel)) worker_cancelled(w, cancel);
             worker_died(w, "worker read");
         }
         /* No bytes ready: wait briefly, then check whether the process is gone. */
@@ -438,8 +458,10 @@ static void read_all(Worker *w, void *buf, size_t n, CancelToken *cancel = nullp
             if (wr == WAIT_OBJECT_0) {
                 /* Drain a final partial buffer before declaring it dead. */
                 DWORD left = 0;
-                if (!PeekNamedPipe(w->out, nullptr, 0, nullptr, &left, nullptr) || left == 0)
+                if (!PeekNamedPipe(w->out, nullptr, 0, nullptr, &left, nullptr) || left == 0) {
+                    if (cancel_requested(cancel)) worker_cancelled(w, cancel);
                     worker_died(w, "worker read");
+                }
             }
         } else {
             Sleep(5);
@@ -453,12 +475,16 @@ static void read_all(Worker *w, void *buf, size_t n, CancelToken *cancel = nullp
         int r = ::poll(&pfd, 1, 50);
         if (r < 0) {
             if (errno == EINTR) continue;
+            if (cancel_requested(cancel)) worker_cancelled(w, cancel);
             worker_died(w, "worker read");
         }
         if (r == 0) continue;
         ssize_t got = ::read(w->out, p, n);
         if (got < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (got <= 0) worker_died(w, "worker read");
+        if (got <= 0) {
+            if (cancel_requested(cancel)) worker_cancelled(w, cancel);
+            worker_died(w, "worker read");
+        }
         p += got; n -= (size_t)got;
     }
 #endif
@@ -466,6 +492,7 @@ static void read_all(Worker *w, void *buf, size_t n, CancelToken *cancel = nullp
 
 static void shutdown_worker(Worker *w) {
     if (!w) return;
+    std::lock_guard<std::mutex> life(w->life_mu);
 #ifdef _WIN32
     if (w->proc.hProcess) { TerminateProcess(w->proc.hProcess, 1); WaitForSingleObject(w->proc.hProcess, 2000); CloseHandle(w->proc.hProcess); CloseHandle(w->proc.hThread); w->proc.hProcess = nullptr; w->proc.hThread = nullptr; }
     if (w->in) { CloseHandle(w->in); w->in = nullptr; }
@@ -515,6 +542,12 @@ static std::string windows_env_block(bool gpu) {
 static void set_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD);
     if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+/* Non-blocking worker pipes let read_all/write_all poll the cancellation token
+   instead of sitting inside a blocking read()/write() past the deadline. */
+static void set_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 #endif
 
@@ -580,6 +613,11 @@ static Worker *spawn_worker(const std::string &exe, bool gpu, const std::string 
         }
         close(pin[0]); close(pout[1]);
         w->pid = pid; w->in = pin[1]; w->out = pout[0];
+        /* The parent ends are non-blocking so cancellation is observed by the
+           50 ms poll loops rather than by a read()/write() that outlives the
+           deadline (T1.4). */
+        set_nonblock(w->in);
+        set_nonblock(w->out);
 #endif
         unsigned char h[16];
         read_all(w, h, 16, cancel);
@@ -612,12 +650,15 @@ static void restart_worker(Worker *w, CancelToken *cancel = nullptr) {
     std::lock_guard<std::mutex> lk(w->io_mu);
     shutdown_worker(w);
     Worker *n = spawn_worker(w->exe, w->gpu, w->name, w->schema_hi, w->schema_lo, cancel);
+    {
+        std::lock_guard<std::mutex> life(w->life_mu);
 #ifdef _WIN32
-    w->in = n->in; w->out = n->out; w->proc = n->proc;
+        w->in = n->in; w->out = n->out; w->proc = n->proc;
 #else
-    w->in = n->in; w->out = n->out; w->pid = n->pid;
+        w->in = n->in; w->out = n->out; w->pid = n->pid;
 #endif
-    w->alive = true;
+        w->alive = true;
+    }
     {
         std::lock_guard<std::mutex> gl(g_workers_mu);
         g_workers.erase(std::remove(g_workers.begin(), g_workers.end(), n), g_workers.end());
@@ -634,7 +675,15 @@ static std::atomic<long> g_corr{1};
 
 static V worker_call(Worker *w, long op, const std::vector<V> &args, const std::string &ret = "",
                      CancelToken *cancel = nullptr) {
-    std::lock_guard<std::mutex> io_lock(w->io_mu);
+    /* T1.4: waiting for a busy worker must itself be cancellable, otherwise a
+       timed-out branch can sit behind another branch's hung call until the
+       generic fallback fires.  Nothing is in flight for *this* call yet, so a
+       cancellation here never has to kill the worker. */
+    std::unique_lock<std::mutex> io_lock(w->io_mu, std::defer_lock);
+    while (!io_lock.try_lock()) {
+        if (cancel_requested(cancel)) throw Cancelled{};
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
     if (!w->alive) {
         PiError e("WorkerDied");
         e.worker = w;
@@ -725,12 +774,33 @@ static V worker_call(Worker *w, long op, const std::vector<V> &args, const std::
     return V::payload_of(std::move(vals));
 }
 
+// -------------------------------------------------------- ring restart epochs
+// Decision 5 / T1.4: a controller restart replays the failed iteration.  A
+// one-slot halo ring can still hold a frame produced by the failed attempt, so
+// the replay's first `send` would block forever waiting for a consumer that
+// only runs after that send.  Every replay therefore starts a new monotonic
+// epoch, and ring frames carry the epoch that produced them: a replay drains
+// the stale frames from its own out-port rings before re-running the
+// controller body, and `send` drops any stale frame it still finds (defence in
+// depth).  Frames from neighbours are *kept* -- they are still the inputs of
+// the replayed iteration.
+static std::atomic<uint64_t> g_restart_epoch{1};
+
+static inline uint64_t restart_epoch() {
+    return g_restart_epoch.load(std::memory_order_relaxed);
+}
+/* Start a new epoch and return its id (strictly increasing, never 0). */
+static inline uint64_t begin_restart_epoch() {
+    return g_restart_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 // ------------------------------------------------------------------ channels
 struct ChannelClosed {};
 struct Channel {
     size_t cap;
     std::deque<V> q;
     bool closed = false;
+    bool ring = false;   // a system halo ring: single producer, replay-aware
     std::mutex mu;
     std::condition_variable cv;
     explicit Channel(size_t c) : cap(c) {}
@@ -741,17 +811,38 @@ struct Channel {
     }
 };
 
+/* Drop ring frames produced before `now`.  The caller must hold ch.mu. */
+static bool purge_stale_ring_frames_locked(Channel &ch, uint64_t now) {
+    if (!ch.ring) return false;
+    bool dropped = false;
+    while (!ch.q.empty() && ch.q.front().frame_epoch < now) {
+        ch.q.pop_front();
+        dropped = true;
+    }
+    if (dropped) ch.cv.notify_all();
+    return dropped;
+}
+
 static void chan_send(const V &c, const V &v, CancelToken *cancel = nullptr) {
     if (c.kind != V::CHAN || !c.tx) die("send needs a Tx");
     auto ch = c.chan;
     if (!ch) return;
     std::unique_lock<std::mutex> lk(ch->mu);
+    // T1.4: a frame from before the current epoch can never block a replay.
+    if (ch->ring) purge_stale_ring_frames_locked(*ch, restart_epoch());
     while (!(ch->closed || ch->q.size() < ch->cap)) {
         if (cancel_requested(cancel)) throw Cancelled{};
         ch->cv.wait_for(lk, std::chrono::milliseconds(25));
+        if (ch->ring) purge_stale_ring_frames_locked(*ch, restart_epoch());
     }
     if (ch->closed) throw ChannelClosed{};
-    ch->q.push_back(v);
+    if (ch->ring) {
+        V tagged = v;
+        tagged.frame_epoch = restart_epoch();
+        ch->q.push_back(std::move(tagged));
+    } else {
+        ch->q.push_back(v);
+    }
     ch->cv.notify_all();
 }
 static bool chan_is_closed(const V &c) {
@@ -801,7 +892,37 @@ struct Instance {
     std::vector<V> tick_rx;
     std::string family;
     std::vector<long> pos;
+    /* T1.4: cancelled by `close`/scope exit so a controller wedged in a sleep,
+       channel wait or blocked worker call can be cancelled and joined instead
+       of delaying shutdown until its timeout expires. */
+    std::shared_ptr<CancelToken> stop_token;
 };
+
+/* T1.4/Decision 5: before a replay re-runs the controller body, drop the ring
+   frames this instance produced in an earlier epoch.  A ring channel is
+   single-producer, so an instance's own stale frames can only sit in its
+   `out` ports; the replay's first `send` therefore cannot block on a full
+   one-slot ring.  Frames from neighbours stay queued: they are still the
+   inputs the replayed iteration needs. */
+static size_t drain_stale_ring_frames(const std::shared_ptr<Instance> &inst, uint64_t epoch) {
+    size_t dropped = 0;
+    if (!inst) return 0;
+    for (auto &kv : inst->rings) {
+        for (V &end : kv.second) {
+            if (!end.tx || end.kind != V::CHAN || !end.chan) continue;
+            Channel &ch = *end.chan;
+            std::lock_guard<std::mutex> lk(ch.mu);
+            bool any = false;
+            while (!ch.q.empty() && ch.q.front().frame_epoch < epoch) {
+                ch.q.pop_front();
+                any = true;
+                dropped++;
+            }
+            if (any) ch.cv.notify_all();
+        }
+    }
+    return dropped;
+}
 
 struct SystemVal {
     std::string name;
@@ -900,7 +1021,7 @@ struct Interp {
     V instantiate_system(const std::string &name, const std::vector<V> &args);
     V sys_member(const V &obj, const std::string &field);
     V sys_index(const V &obj, const std::vector<long> &pos);
-    void system_push(const V &op);
+    void system_push(const V &op, CancelToken *cancel = nullptr);
     int handle_instance_failure(const PiError &e);
     std::shared_ptr<Instance> current_inst;
     std::vector<ScopeFrame> scopes;
@@ -1231,6 +1352,8 @@ struct PreviewInfo {
    The raw .frames.bin file remains the full-resolution record. */
 static PreviewInfo write_frame_images(const fs::path &outdir, const std::string &name,
                                       long rows, long cols, long count) {
+    (void)rows;
+    (void)cols;
     PreviewInfo info;
     fs::path src = outdir / (name + ".frames.bin");
     std::ifstream f(src, std::ios::binary);
@@ -1517,10 +1640,13 @@ V Interp::sys_index(const V &obj, const std::vector<long> &pos) {
     V v; v.kind = V::INSTANCE; v.inst = it->second; v.sys = sys; return v;
 }
 
-void Interp::system_push(const V &op) {
+void Interp::system_push(const V &op, CancelToken *cancel) {
     auto sys = op.sys;
     if (op.field == "close") {
         for (auto &i : sys->instances) {
+            /* T1.4: cancel the controller's blocking points first so a
+               `sleep`/blocked call does not delay shutdown/join. */
+            if (i->stop_token) i->stop_token->cancelled.store(true);
             i->stopped.store(true);
             for (auto &kv : i->env)
                 if (kv.second.kind == V::WORKER && kv.second.worker) shutdown_worker(kv.second.worker);
@@ -1544,14 +1670,23 @@ void Interp::system_push(const V &op) {
     std::vector<long> before;
     for (auto &i : insts) before.push_back(i->iterations.load());
     for (auto &i : insts) {
-        if (port == "tick" && i->tick_tx.kind == V::CHAN) chan_send(i->tick_tx, V());
+        if (port == "tick" && i->tick_tx.kind == V::CHAN) chan_send(i->tick_tx, V(), cancel);
     }
     for (size_t k = 0; k < insts.size(); k++) {
         auto &i = insts[k];
         std::unique_lock<std::mutex> lk(i->mu);
-        bool ok = i->cv.wait_for(lk, std::chrono::seconds(30), [&] {
-            return i->iterations.load() > before[k] || i->stopped.load() || i->failed.load();
-        });
+        // T1.4: a `timeout` around a push must observe its deadline even when a
+        // controller is wedged; poll in short slices and honour the token.
+        auto push_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        bool ok = false;
+        while (true) {
+            ok = i->cv.wait_for(lk, std::chrono::milliseconds(25), [&] {
+                return i->iterations.load() > before[k] || i->stopped.load() || i->failed.load();
+            });
+            if (ok) break;
+            if (cancel_requested(cancel)) throw Cancelled{};
+            if (std::chrono::steady_clock::now() >= push_deadline) break;
+        }
         if (!ok) throw PiError("PushTimeout");
         if (i->failed.load()) throw PiError("WorkerDied");
         if (i->stopped.load() && i->iterations.load() <= before[k]) throw PiError("Stopped");
@@ -1586,6 +1721,7 @@ V Interp::instantiate_system(const std::string &name, const std::vector<V> &args
         while (true) {
             auto inst = std::make_shared<Instance>();
             inst->family = fam;
+            inst->stop_token = std::make_shared<CancelToken>();
             std::vector<long> pos;
             for (size_t d = 0; d < axes.size(); d++) pos.push_back(axes[d][idx[d]]);
             inst->pos = pos;
@@ -1637,6 +1773,7 @@ V Interp::instantiate_system(const std::string &name, const std::vector<V> &args
                     std::vector<V> ends;
                     for (int k = 0; k < n; k++) {
                         auto ch = std::make_shared<Channel>(1);
+                        ch->ring = true;   // halo rings are replay-aware (T1.4)
                         V e; e.kind = V::CHAN; e.chan = ch; e.tx = out; ends.push_back(e);
                     }
                     inst->rings[pn] = ends;
@@ -1760,11 +1897,20 @@ V Interp::instantiate_system(const std::string &name, const std::vector<V> &args
                         branch.gpu = self->gpu;
                         branch.outdir = self->outdir;
                         branch.current_inst = inst;
+                        /* Cancelled by the system's close path so a wedged
+                           controller is cancellable (T1.4). */
+                        branch.cancel = inst->stop_token;
                         while (true) {
                             try {
                                 branch.stmt(ctrl["body"]);
                                 break;
                             } catch (const RestartController &) {
+                                // T1.4/Decision 5: replay under a new monotonic
+                                // epoch and drain the frames this instance
+                                // produced in the failed attempt, so the replay's
+                                // first halo `send` cannot block on a full ring.
+                                uint64_t epoch = begin_restart_epoch();
+                                drain_stale_ring_frames(inst, epoch);
                                 branch.env = inst->env;
                             }
                         }
@@ -1788,7 +1934,7 @@ V Interp::call(const J &n) {
     if (fn["_"].str == "Member") {
         V fv = eval(fn);
         if (fv.kind == V::WORKER || fv.kind == V::INSTANCE || fv.kind == V::TUPLE) return fv;
-        if (fv.kind == V::SYSCALL) { system_push(fv); return V(); }
+        if (fv.kind == V::SYSCALL) { system_push(fv, this->cancel.get()); return V(); }
         die("unsupported member call");
     }
     if (plan["systems"].has(fname)) {
@@ -1896,6 +2042,7 @@ V Interp::call(const J &n) {
         V w = eval(args.arr.at(0));
         if (w.kind == V::WORKER && w.worker) {
             std::lock_guard<std::mutex> lk(w.worker->io_mu);
+            std::lock_guard<std::mutex> life(w.worker->life_mu);
 #ifdef _WIN32
             if (w.worker->proc.hProcess) TerminateProcess(w.worker->proc.hProcess, 1);
 #else
@@ -2530,17 +2677,31 @@ void Interp::stmt(const J &n) {
             /* P2: cancel the branch and join it; never detach.  Blocking points
                inside the branch poll this token (worker I/O, sleeps, channels). */
             tok->cancelled.store(true);
-            bool stopped = st->cv.wait_for(lk, std::chrono::seconds(10),
-                                           [&] { return st->done; });
-            lk.unlock();
-            if (!stopped) {
-                /* Cancellation should be prompt; if something unforeseen is
-                   still blocked, kill the workers it could be waiting on. */
-                kill_all_workers();
-                th.join();
-            } else {
-                th.join();
+#ifdef _WIN32
+            /* T1.4: a synchronous WriteFile on a full worker pipe cannot poll
+               the token.  The supervisor aborts the branch thread's in-flight
+               pipe I/O so the deadline is observed within the budget instead
+               of after the generic fallback; the aborted call is attributed to
+               the cancellation by write_all/read_all. */
+            HANDLE branch_native = th.native_handle();
+#endif
+            bool stopped = false;
+            /* Cancellation should be prompt; poll in short slices.  If
+               something unforeseen is still blocked after 10 s, kill the
+               workers it could be waiting on and join. */
+            for (int slice = 0; slice < 400; slice++) {
+                if (st->cv.wait_for(lk, std::chrono::milliseconds(25),
+                                    [&] { return st->done; })) {
+                    stopped = true;
+                    break;
+                }
+#ifdef _WIN32
+                CancelSynchronousIo(branch_native);
+#endif
             }
+            lk.unlock();
+            if (!stopped) kill_all_workers();
+            th.join();
             PiError e("Deadline");
             e.worker = tok->cancelled_worker.load();
             throw e;

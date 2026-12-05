@@ -62,3 +62,5 @@ cases:
     '
 - name: float_strict
   compile_fail: type error
+- name: float_mixed
+  compile_fail: type error

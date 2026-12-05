@@ -319,6 +319,19 @@ def tokenize(source: str, filename: str = "<input>") -> List[Token]:
 
         # Numbers (integers and floats).
         if ch.isdigit() or (ch == "-" and i + 1 < n and source[i + 1].isdigit()):
+            start_i = i + 1 if ch == "-" else i
+            if start_i + 1 < n and source[start_i] == "0" and source[start_i + 1] in "xX":
+                raise SyntaxErr(
+                    "hexadecimal integer literals are not supported; use a decimal literal", loc())
+            if start_i + 1 < n and source[start_i] == "0" and source[start_i + 1] in "bB":
+                raise SyntaxErr(
+                    "binary integer literals are not supported; use a decimal literal", loc())
+            underscore = source.find("_", start_i)
+            if underscore >= 0:
+                prefix = source[start_i:underscore]
+                if prefix.isdigit() and underscore + 1 < n and source[underscore + 1].isdigit():
+                    raise SyntaxErr(
+                        "digit separators in integer literals are not supported; write the digits without '_'", loc())
             scanned = _scan_number(source, i)
             if scanned is not None:
                 end, is_float = scanned

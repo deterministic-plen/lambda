@@ -522,6 +522,8 @@ def compile_and_run_c_checks(work: str, atomic_rc: bool) -> None:
     cmd.extend([src, "-o", exe])
     if os.name != "nt":
         cmd.extend(["-lm", "-pthread"])
+    else:
+        cmd.extend(["-luser32", "-lgdi32"])
     proc = subprocess.run(cmd, capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=180)
     if proc.returncode != 0:

@@ -280,15 +280,27 @@ def load_source(path: Path) -> tuple[dict, Path]:
     else:
         data = load_numeric_text(path)
     if data is None and suffix in (".bin", ".lmb1"):
-        # Reuse the existing LMB1 decoder for stream files.
-        sys.path.insert(0, str(HERE.parent))
         try:
-            from stream_plot import decode, frames  # type: ignore
             series = {}
             with path.open("rb") as f:
-                for tag, _flags, sid, payload in frames(f):
-                    if tag in (1, 2):
-                        series.setdefault(sid, []).extend(decode(tag, payload))
+                while True:
+                    hdr = f.read(16)
+                    if not hdr:
+                        break
+                    if len(hdr) != 16:
+                        raise EOFError("truncated frame header")
+                    magic, tag, _flags, _reserved, sid, nbytes = struct.unpack("<4sBBHII", hdr)
+                    if magic != b"LMB1":
+                        raise ValueError(f"bad frame magic {magic!r}")
+                    payload = f.read(nbytes)
+                    if len(payload) != nbytes:
+                        raise EOFError("truncated frame payload")
+                    if tag == 1:
+                        vals = struct.unpack(f"<{len(payload) // 8}d", payload)
+                        series.setdefault(sid, []).extend(vals)
+                    elif tag == 2:
+                        vals = struct.unpack(f"<{len(payload) // 8}q", payload)
+                        series.setdefault(sid, []).extend(vals)
             data = {"series": [{"name": f"stream {sid}", "kind": "line",
                                 "x": list(range(len(v))), "y": list(v)}
                                for sid, v in sorted(series.items())]}

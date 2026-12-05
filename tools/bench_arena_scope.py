@@ -1,4 +1,4 @@
-﻿"""Benchmark scoped arena reclamation on a build/drop tail loop."""
+"""Benchmark scoped arena reclamation on a build/drop tail loop."""
 from __future__ import annotations
 
 import os

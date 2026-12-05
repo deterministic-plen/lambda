@@ -1,0 +1,11 @@
+﻿include "lib/prime.lambda"
+if (== (str-len (println "m1-before")) 0)
+then
+  if (== (head (pmap count-block (range 0 160))) 0)
+  then
+    if (== (str-len (println "m2-after-pmap")) 0)
+    then
+      if (== (str-len (println "m3-done")) 0) then 0 else 1
+    else 1
+  else 1
+else 0

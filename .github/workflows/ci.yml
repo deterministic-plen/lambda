@@ -107,6 +107,22 @@ jobs:
       - name: Run Pi editor tests
         run: python editors/test_pi_highlight.py
 
+  docs-links:
+    name: Markdown link check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Checks only internal links; external URLs are counted but not fetched.
+      - name: Check internal Markdown links
+        run: python tools/check_md_links.py
+
   valgrind-smoke:
     name: Valgrind smoke subset
     runs-on: ubuntu-latest

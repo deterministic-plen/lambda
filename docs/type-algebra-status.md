@@ -2,7 +2,9 @@
 
 This is the implementation audit for the type-algebra/recursive-ADT work.
 It separates what is implemented and verified from what is still speculative or
-intentionally deferred.
+intentionally deferred.  For the overall project status see
+[`STATUS.md`](STATUS.md) / [`MISSION-STATUS.md`](MISSION-STATUS.md) and for the
+written reasons behind the deferred items see [`P2-DEFERRED.md`](P2-DEFERRED.md).
 
 ## Implemented
 
@@ -77,8 +79,14 @@ intentionally deferred.
   type-algebra prototype.
 - **List/CSR edge layout for non-ADT element types** and general variable
   arity beyond child lists.
-- **Garbage collection / arena reuse.** Arenas are process-lifetime and freed
-  at exit; there is no compaction or reclamation during execution.
+- **Garbage collection / arena reuse.** PR-17 landed row refcounts and a
+  per-arena free list, so fresh owned-local graphs with scalar / RC-safe
+  arena-ADT fields are reclaimed during execution.  Full Perceus reuse does not:
+  escaped/shared graphs, list/function/boxed fields and some accumulator-built
+  chains still retain until the `LAMBDA_ARENA_MAX_ROWS` cap / program exit
+  (safe leaks), and there is no compaction.  See
+  [`arena-performance.md`](arena-performance.md) and
+  [`P2-DEFERRED.md`](P2-DEFERRED.md).
 - **Thread-safe ADT arenas.** The words-pointer cache and arenas assume a
   single constructing thread; parallel ADT construction is not supported.
 - **Lazy `if` in the bytecode prototype.** Both branch instruction sequences are

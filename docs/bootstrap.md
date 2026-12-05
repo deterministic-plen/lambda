@@ -173,8 +173,13 @@ fields (see [`type-algebra-status.md`](type-algebra-status.md)).  Still missing:
 
 - record/string/list/array payload fields (payloads are scalar/enum-only);
 - first-class ADT values (lists or closures containing `data` values);
-- generic ADTs and monomorphization; `type` cannot be recursive, so use `data`;
-- arena reclamation: `data` arenas are process-lifetime (PR F2).
+- generic ADT monomorphization (generic `data` type-checks, but the runtime
+  representation is erased/boxed); `type` cannot be recursive, so use `data`;
+- arena reclamation: reference-counted rows with a per-arena free list landed
+  (PR-17) for the conservative owned-local subset; escaped/shared graphs and
+  boxed/list fields still retain until the arena cap, so plan for safe leaks.
+  See [`arena-performance.md`](arena-performance.md) and
+  [`P2-DEFERRED.md`](P2-DEFERRED.md).
 
 Do not mirror the Python classes' mutable semantic fields (`binding`, `type`,
 `pattern_tags`, `arm_bindings`) directly in the syntax ADT.  Those belong in a

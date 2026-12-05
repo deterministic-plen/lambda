@@ -1,0 +1,14 @@
+data Result 
+compute → (λ op a b.
+match op 
+'+' → (+ a b) |
+'-' → (- a b) |
+'*' → (* a b) |
+'/' → (/ a b) 
+_ \to ()
+)
+main \to (
+    a \to (println "A calculator program!")
+    operator \to (read-line "Enter operator:")
+
+)

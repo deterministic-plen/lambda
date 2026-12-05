@@ -132,10 +132,9 @@ def test_per_arena_free_list_is_thread_safe(tmp_path: Path) -> None:
         pytest.skip("clang is required for the arena runtime harness")
     sys.path.insert(0, str(ROOT))
     from runtime import RUNTIME_C  # collection stays cheap
-    from runtime_ext import RUNTIME_EXTRA_C
 
     src = tmp_path / "arena_threads.c"
-    src.write_text(RUNTIME_C + RUNTIME_EXTRA_C + HARNESS, encoding="utf-8")
+    src.write_text(RUNTIME_C + HARNESS, encoding="utf-8")
     suffix = ".exe" if os.name == "nt" else ""
     cache = _cache_dir()
     if cache is None:
@@ -143,7 +142,7 @@ def test_per_arena_free_list_is_thread_safe(tmp_path: Path) -> None:
         cached = False
     else:
         key = hashlib.sha256(
-            (RUNTIME_C + RUNTIME_EXTRA_C + HARNESS + clang + sys.platform).encode("utf-8")
+            (RUNTIME_C + HARNESS + clang + sys.platform).encode("utf-8")
         ).hexdigest()[:20]
         exe = cache / f"arena-threads-{key}{suffix}"
         cached = exe.is_file()

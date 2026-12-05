@@ -1,10 +1,21 @@
 # Type and ownership roadmap
 
-Status: nullary enums, exhaustive `match`, LLVM `switch`, tail calls inside
-match arms, monomorphic unboxed product types, and fixed-mode monomorphic sum
-types with up to four inline scalar payload fields are implemented.  Variable
-payloads/arenas, borrowing, defunctionalization, generics, and SIMD remain
-proposals.
+> **Historical design roadmap.**  This page records the original proposals and
+> their state at the time.  Much of it has since landed in restricted form:
+> recursive/generic `data` (erased/boxed runtime), typed linear-array analysis
+> (PR-15) with documented carve-outs, defunctionalization/tag verifiers with the
+> closure ABI retained (PR-14), and arena row reclamation for a conservative
+> subset (PR-17).  SIMD-friendly loop codegen and full generic
+> monomorphization remain open.  For current status see
+> [`STATUS.md`](STATUS.md) / [`MISSION-STATUS.md`](MISSION-STATUS.md), and for
+> remaining limits [`P2-DEFERRED.md`](P2-DEFERRED.md).
+
+Status at the time: nullary enums, exhaustive `match`, LLVM `switch`, tail calls
+inside match arms, monomorphic unboxed product types, and fixed-mode
+monomorphic sum types with up to four inline scalar payload fields were
+implemented.  Variable payloads/arenas, borrowing, defunctionalization,
+generics, and SIMD were proposals then; the banner above records which landed
+later.
 
 ## 1. Nominal product types
 

@@ -1,5 +1,13 @@
 # Roadmap checklist
 
+> **Historical checklist.**  This page records the plan and its state at the
+> time it was written.  Later rounds landed several items (recursive `data`,
+> inferred borrowing for arrays/strings/lists, arena row reclamation); those
+> entries are marked **[now done]** below, and the rest is retained as the
+> original checklist.  For current status see
+> [`STATUS.md`](STATUS.md) / [`MISSION-STATUS.md`](MISSION-STATUS.md), and for
+> remaining limits [`P2-DEFERRED.md`](P2-DEFERRED.md).
+
 Status of the items in [roadmap.md](roadmap.md).  “Done” means implemented,
 tested, and delivered in both the workspace and clone.  Bigint note: the
 library remains idiomatic Lambda; structural compiler/runtime optimizations
@@ -21,8 +29,9 @@ brought `F(1,000,000)` compute from ~706 ms to ~88 ms without new primitives.
 - [ ] Arena-backed variable-size payloads
 - [ ] 16-byte `segment/block/offset/len/layout/flags` descriptor
 - [ ] Nested product/sum payload fields
-- [ ] Generic ADTs / monomorphization
-- [ ] Recursive types
+- [ ] Generic ADT monomorphization (generic `data` type-checks, but the runtime
+      representation is still erased/boxed)
+- [x] Recursive `data` ADTs with arena/boxed layouts — **[now done]**
 
 ## Ownership and borrowing
 
@@ -34,7 +43,9 @@ brought `F(1,000,000)` compute from ~706 ms to ~88 ms without new primitives.
 - [x] Reject first-class borrowed-parameter functions
 - [x] True non-owning borrow ABI: no retain at call, no release in callee
 - [x] LLVM `nocapture readonly` on borrowed parameters
-- [ ] Inferred borrowing for read-only array parameters
+- [x] Inferred borrowing for read-only array/string/list parameters (flat
+      arrays, strings and lists; bigint/vector consume carve-outs documented)
+      — **[now done]**
 - [ ] RC-fallback deprecation warnings
 - [ ] Strict linear checker for non-array values
 - [ ] Safe `noalias` with alias/exclusivity proof
@@ -78,9 +89,9 @@ brought `F(1,000,000)` compute from ~706 ms to ~88 ms without new primitives.
 - [x] Immutable array metadata caching and `!invariant.load`
 - [x] Lock-free array-data pool in single-threaded builds
 - [x] Karatsuba squaring, in-place combine subtraction, tuned cutoffs
-- [ ] Inferred borrowing for read-only array parameters (explicit `&` is used)
+- [x] Inferred borrowing for read-only array/string/list parameters — **[now done]**
 - [ ] FFT/NTT multiplication for GMP-class throughput
-- [ ] Document pure-parallelism expressiveness limits
+- [ ] Document pure-parallelism expressiveness limits (`docs/parallelism.md` covers the design and invariants, not a completeness statement)
 
 ## Syntax budget
 

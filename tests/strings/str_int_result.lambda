@@ -1,0 +1,6 @@
+﻿include "string.lambda"
+status → (λs: String. match (str->int-result s) IntOk v → (int->str v) | IntOverflow → "overflow" | IntInvalid → "invalid")
+[(status "0"), (status "-0"), (status "42"), (status "-42"),
+ (status "9223372036854775807"), (status "-9223372036854775808"),
+ (status "9223372036854775808"), (status "-9223372036854775809"),
+ (status ""), (status "+"), (status "12x"), (status " 1")]

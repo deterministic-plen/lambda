@@ -34,6 +34,7 @@ data StringCursor = StringCursor (source: String, byte_offset: Int)
 data StringStep = StringEnd | StringChar (code: Int, rest: StringCursor)
 data ByteCursor = ByteCursor (source: String, byte_offset: Int)
 data ByteStep = ByteEnd | Byte (value: Int, rest: ByteCursor)
+data IntParse = IntOk (value: Int) | IntOverflow | IntInvalid
 
 utf8-length → (λc: Int.
   if (< c 0) then 1
@@ -57,3 +58,31 @@ byte-cursor-next → (λc: ByteCursor.
   match c with ByteCursor s i:
     if (>= i (str-byte-length s)) then ByteEnd
     else (Byte (str-byte-at s i) (ByteCursor s (+ i 1))))
+
+
+; Checked decimal parser.  Unlike the permissive `str->int` primitive, this
+; requires an optional sign followed by at least one decimal digit and reports
+; overflow separately.  The magnitude is accumulated negatively so INT64_MIN
+; is representable; the positive limit is checked at the end.
+str->int-result → (λs: String.
+  n → (str-byte-length s)
+  if (== n 0) then IntInvalid
+  else
+    lead → (str-byte-at s 0)
+    neg → (== lead 45)
+    pos → (== lead 43)
+    start → (if (or neg pos) then 1 else 0)
+    parse → (λi: Int acc: Int digits: Int.
+      if (>= i n) then
+        if (== digits 0) then IntInvalid
+        else if neg then IntOk acc
+        else if (< acc -9223372036854775807) then IntOverflow
+        else (IntOk (- 0 acc))
+      else c → (str-byte-at s i)
+           if (ascii-digit? c) then
+             d → (- c 48)
+             threshold → (/ (+ -9223372036854775808 d) 10)
+             if (< acc threshold) then IntOverflow
+             else (parse (+ i 1) (- (* acc 10) d) (+ digits 1))
+           else IntInvalid)
+    (parse start 0 0))

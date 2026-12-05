@@ -26,7 +26,8 @@ from typing import List, Optional, Tuple
 
 from lambda_ast import (
     App, Block, Borrow, DataCtor, DataDecl, DataField, DataVariant, Def,
-    EnumLit, If, Lam, Lit, Loc, Match, Node, RecordField, RecordLit, SumLit, Var,
+    EnumLit, If, Lam, ListLit, Lit, Loc, Match, Node, RecordField, RecordLit,
+    SumLit, Var,
     walk,
 )
 from errors import SyntaxErr
@@ -162,7 +163,8 @@ OP_CANON = {
     "read-float": "read_float",
 }
 
-LIST_LITERAL_LIMIT = 5000
+LIST_LITERAL_LIMIT = 100_000
+FLAT_LIST_THRESHOLD = 512
 
 INFIX_NAMES = {
     "+", "-", "*", "/", "%", "==", "<", "<=", ">", ">=",
@@ -1042,16 +1044,6 @@ class Parser:
         self.warn_infix_use(first, args)
         return App(first, args, first.loc)
 
-    @staticmethod
-    def _atom_accepts_paren_args(first: Node) -> bool:
-        """Whether ``first`` may absorb a following parenthesised argument.
-
-        Atom kinds that can never be a bare expression statement on their own
-        (a callable name, a primitive operator) accept them; a parenthesised
-        expression does not.
-        """
-        return isinstance(first, (Var, Lam))
-
     def warn_infix_use(self, first: Node, args: List[Node]) -> None:
         """Warn about the ``z == 1`` shape, which is an application.
 
@@ -1121,6 +1113,8 @@ class Parser:
                 f"Build the list with range/cons or split it into chunks",
                 start)
         self.pop_context()
+        if len(elements) > FLAT_LIST_THRESHOLD:
+            return ListLit(elements, start)
         expr: Node = Var("nil", start)
         for el in reversed(elements):
             expr = App(Var("cons", start), [el, expr], start)

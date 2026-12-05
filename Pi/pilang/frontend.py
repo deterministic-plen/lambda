@@ -72,9 +72,3 @@ def run_frontend(fn: Callable[[], T]) -> T:
             "or reduce its nesting") from e
     finally:
         sys.setrecursionlimit(old_limit)
-
-
-def format_recursion_hint(path: str) -> str:
-    """Human-readable hint used when a program is rejected for nesting."""
-    return (f"{path}: program is nested too deeply to be serialised as a plan; "
-            "split the expression into sequential bindings")

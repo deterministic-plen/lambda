@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -75,12 +76,16 @@ def fake_worker_c_source() -> str:
 #ifdef _WIN32
 #include <io.h>
 #include <fcntl.h>
+#include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
-static void put_hello(uint64_t hi, uint64_t lo) {
+static void put_hello_sid(uint64_t hi, uint64_t lo, uint32_t stream_id) {
     unsigned char h[16] = {'L','M','B','1',2,0,0,0, 0,0,0,0, 24,0,0,0};
     unsigned char body[24];
     uint64_t version = 2;
+    memcpy(h + 8, &stream_id, 4);
     memcpy(body, &hi, 8);
     memcpy(body + 8, &lo, 8);
     memcpy(body + 16, &version, 8);
@@ -88,6 +93,8 @@ static void put_hello(uint64_t hi, uint64_t lo) {
     fwrite(body, 1, 24, stdout);
     fflush(stdout);
 }
+
+static void put_hello(uint64_t hi, uint64_t lo) { put_hello_sid(hi, lo, 0); }
 
 static void put_reply(long corr, const double *vals, long count) {
     unsigned char h[16] = {'L','M','B','1',1,0,0,0, 0,0,0,0, 0,0,0,0};
@@ -120,7 +127,20 @@ int main(void) {
         put_hello(0x1122334455667788ull, 0x99aabbccddeeff00ull);
         return 0;
     }
+    if (strcmp(mode, "bad_stream") == 0) {
+        put_hello_sid(hi, lo, 1);
+        return 0;
+    }
     put_hello(hi, lo);
+    if (strcmp(mode, "no_read") == 0) {
+        /* Never drain stdin: Pi's request write blocks once the pipe fills. */
+#ifdef _WIN32
+        Sleep(120000);
+#else
+        sleep(120);
+#endif
+        return 0;
+    }
     if (!fgets(line, sizeof(line), stdin)) return 0;
     corr = strtoll(line, NULL, 10);
     if (!fgets(line, sizeof(line), stdin)) return 0;
@@ -131,6 +151,25 @@ int main(void) {
         if (!fgets(line, sizeof(line), stdin)) break;
     if (strcmp(mode, "stats_negative") == 0) {
         double vals[2] = {1.0, -1.0};
+        put_reply(corr, vals, 2);
+        return 0;
+    }
+    if (strcmp(mode, "huge_length") == 0) {
+        /* A4: a frame length far past PI_MAX_FRAME must be rejected before
+           the body is read or a 4 GiB buffer is allocated. */
+        unsigned char h[16] = {'L','M','B','1',1,0,0,0, 0,0,0,0, 0,0,0,0};
+        uint32_t sid = (uint32_t)corr, n = 0xFFFFFFF0u;
+        memcpy(h + 8, &sid, 4);
+        memcpy(h + 12, &n, 4);
+        fwrite(h, 1, 16, stdout);
+        fflush(stdout);
+        return 0;
+    }
+    if (strcmp(mode, "echo_nargs") == 0) {
+        /* A6: reply with the number of argument lines the request carried, so
+           a test can verify Pi counted and serialised the request exactly once.
+           Reply body is [Ok, nargs]. */
+        double vals[2] = {0.0, (double)nargs};
         put_reply(corr, vals, 2);
         return 0;
     }
@@ -160,3 +199,73 @@ def fake_worker() -> str:
         pytest.skip("cannot compile the fake worker: " + (proc.stderr or proc.stdout))
     _session_fake_worker = str(exe)
     return _session_fake_worker
+
+
+def running_process_names() -> set[str]:
+    """Best-effort lower-case basenames (``.exe`` stripped) of live processes.
+
+    Used by the supervision tests to prove that a timed-out worker was actually
+    terminated and reaped rather than leaked (T1.4 acceptance).  Returns an
+    empty set when the platform's process table cannot be read; callers then
+    skip the assertion.
+    """
+    names: set[str] = set()
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return names
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(entry)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                names.add(entry.szExeFile.lower())
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+    elif os.path.isdir("/proc"):
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                names.add(os.path.basename(os.readlink("/proc/" + pid + "/exe")).lower())
+            except OSError:
+                continue
+    return {n[:-4] if n.endswith(".exe") else n for n in names}
+
+
+def wait_process_gone(stem: str, timeout: float = 5.0) -> bool:
+    """Wait until no process whose image name is *stem* remains."""
+    want = stem.lower()
+    if want.endswith(".exe"):
+        want = want[:-4]
+    deadline = time.monotonic() + timeout
+    while True:
+        if want not in running_process_names():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)

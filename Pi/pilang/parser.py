@@ -61,10 +61,6 @@ class Parser:
     def at_kw(self, *kws: str, k: int = 0) -> bool:
         return self.peek(k).is_kw(*kws)
 
-    def at_word(self, *words: str, k: int = 0) -> bool:
-        t = self.peek(k)
-        return t.kind in ("IDENT", "KW", "CONID") and t.text in words
-
     def accept_op(self, *ops: str) -> Optional[Token]:
         if self.at_op(*ops):
             return self.next()

@@ -68,12 +68,24 @@ static long g_last_n = 0, g_rows = 0, g_cols = 0;
 static int g_schema_set = 0;
 static uint64_t g_schema_hi = 0, g_schema_lo = 0;
 
-static void die(const char *msg) {
+#if defined(__GNUC__) || defined(__clang__)
+#define PI_NORETURN __attribute__((noreturn))
+#else
+#define PI_NORETURN
+#endif
+
+static PI_NORETURN void die(const char *msg) {
     fprintf(stderr, "pi-aot: %s\n", msg);
     exit(1);
 }
-static void die_errno(const char *msg) {
-    fprintf(stderr, "pi-aot: %s: %s\n", msg, strerror(errno));
+static PI_NORETURN void die_errno(const char *msg) {
+    char buf[256];
+#ifdef _WIN32
+    if (strerror_s(buf, sizeof(buf), errno) != 0) snprintf(buf, sizeof(buf), "errno %d", errno);
+#else
+    snprintf(buf, sizeof(buf), "%s", strerror(errno));
+#endif
+    fprintf(stderr, "pi-aot: %s: %s\n", msg, buf);
     exit(1);
 }
 
@@ -94,13 +106,16 @@ static PiVal pi_payload(long n) {
 }
 
 /* P7: NaN, infinities and out-of-range values are undefined behaviour in a raw
-   double->integer cast; reject them (fractional values still truncate). */
+   double->integer cast; reject them (fractional values still truncate).
+   `(double)LONG_MAX` rounds up to 2^63 on LP64, so compare against
+   LONG_MAX+1 (exact in double on both LLP64 and LP64) instead. */
 static long pi_as_int(PiVal v) {
     double d;
     if (v.kind != PI_NUM) die("AOT: expected a number");
     d = v.num;
     if (!isfinite(d)) die("AOT: integer conversion of a non-finite number");
-    if (d < (double)LONG_MIN || d > (double)LONG_MAX) die("AOT: integer out of range");
+    if (d < (double)LONG_MIN || d >= (double)LONG_MAX + 1.0)
+        die("AOT: integer out of range");
     return (long)d;
 }
 static PiVal pi_index(PiVal v, long i) {
@@ -176,7 +191,7 @@ static PiVal pi_spawn(const char *exe, int gpu) {
     if (!exe || strchr(exe, '"')) die("worker path contains a quote");
 #ifdef _WIN32
     SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
-    HANDLE in_r, in_w, out_r, out_w;
+    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
     if (!CreatePipe(&in_r, &in_w, &sa, 0) || !CreatePipe(&out_r, &out_w, &sa, 0))
         die("CreatePipe failed");
     SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
@@ -292,7 +307,10 @@ static void append_arg(Buf *b, PiVal v) {
     die("AOT: only numbers and payloads can cross the seam");
 }
 static long body_int(double d) {
-    if (!isfinite(d) || d < (double)LONG_MIN || d > (double)LONG_MAX)
+    /* A4: reject non-finite / out-of-range frame words (the same rule as the
+       C++ runtime's checked_long; `> (double)LONG_MAX` alone lets 2^63 through
+       on LP64 because that constant rounds up). */
+    if (!isfinite(d) || d < (double)LONG_MIN || d >= (double)LONG_MAX + 1.0)
         die("reply BadFrame value out of range");
     return (long)d;
 }
@@ -317,7 +335,7 @@ static PiVal pi_call(PiWorker *w, long op, int n, PiVal *args) {
         uint32_t sid = (uint32_t)h[8] | ((uint32_t)h[9] << 8) | ((uint32_t)h[10] << 16) | ((uint32_t)h[11] << 24);
         uint32_t nbytes = (uint32_t)h[12] | ((uint32_t)h[13] << 8) | ((uint32_t)h[14] << 16) | ((uint32_t)h[15] << 24);
         double *body;
-        long count, kind, off;
+        long count, kind, off = 0;
         /* A4: never trust the worker's frame length. */
         if ((long)sid != corr) die("reply correlation mismatch");
         if (nbytes < 8 || (nbytes % 8) != 0 || (uint64_t)nbytes > PI_MAX_FRAME)

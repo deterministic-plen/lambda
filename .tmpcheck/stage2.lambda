@@ -1,0 +1,23 @@
+﻿include "lib/prime.lambda"
+
+nth-prime-par → (λn.
+  (if (> (str-len (println "m1-start")) 0)
+   then
+     limit → (upper-bound n)
+     blocks → (float->int (/ (+ (int->float limit) 65535.0) 65536.0))
+     (if (> (str-len (println "m2-blocks")) 0)
+      then
+        counts → (pmap count-block (range 0 blocks))
+        (if (> (str-len (println "m3-after-pmap")) 0)
+         then
+           loc → (find-block counts n)
+           b → (head loc)
+           k → (head (tail loc))
+           (if (> (str-len (println "m4-after-findblock")) 0)
+            then (find-in-block b k)
+            else 1)
+         else 1)
+      else 1)
+   else 0))
+
+(println (nth-prime-par 670000))

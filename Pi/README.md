@@ -438,3 +438,5 @@ server is needed.  Pygments users can import `pi_lexer.PiLexer`; validate with
 * [Embedded/WCET plan](docs/embedded.md) — interpreter limits and AOT target.
 * [Universal viewer](docs/viewer.md) — one WebGL renderer for every data run.
 * [Lambda README](../README.md) — the compute language.
+* [Project status](../docs/STATUS.md) — current repository status snapshot,
+  remaining limits, and the archived historical reviews.

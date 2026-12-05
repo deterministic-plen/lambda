@@ -1,0 +1,2 @@
+﻿y → (pmap (λi. (+ i 1)) (range 0 100000))
+if (== (str-len (println "start")) 0) then (head y) else (head y)

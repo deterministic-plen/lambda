@@ -1,4 +1,4 @@
-﻿"""Mission PR-2 regressions: worker stack guard and GUI bounds."""
+"""Mission PR-2 regressions: worker stack guard and GUI bounds."""
 from __future__ import annotations
 
 import os

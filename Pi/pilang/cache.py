@@ -152,8 +152,3 @@ def install_temp_output(tmp: str, final: str, *, mode: int = 0o700) -> None:
     except OSError:
         pass
     os.replace(tmp, final)
-
-
-def frontend_limited() -> bool:  # pragma: no cover - diagnostic helper
-    """Whether the process is running with the raised frontend limits."""
-    return sys.getrecursionlimit() >= 20000

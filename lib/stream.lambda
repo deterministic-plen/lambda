@@ -25,7 +25,7 @@
 ;   (emit-f64s 1 xs)
 ;   (emit-f64s 2 ys)
 ;
-; and a reader such as tools/stream_plot.py.
+; and a reader such as tools/viewer.py or a custom LMB1 consumer.
 
 put-u32 → (λb off v.
   if (or (< v 0) (> v 4294967295))

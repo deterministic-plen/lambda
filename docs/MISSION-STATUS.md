@@ -1,5 +1,11 @@
 # Mission status — current working tree
 
+This is the **authoritative current-status snapshot** for the repository.  Start
+at [`STATUS.md`](STATUS.md) for the status entry point, and see
+[`P2-DEFERRED.md`](P2-DEFERRED.md) for the written reasons behind every
+remaining limit.  Historical review/audit logs are archived under
+[`archive/`](archive/README.md) and are not current status.
+
 Baseline: the current repository `HEAD` at the start of the mission, per user
 instruction; the historical `7341aa7` baseline in Mission.md was not checked
 out.  Work is in the working tree only — no commits or branches.
@@ -12,7 +18,7 @@ P0/P1 gates remain met.  Main landed areas:
 - PR-2 worker alternate stacks, release-worklist cleanup, GUI overflow checks.
 - PR-3 generic `data`, unannotated match inference, generic accessors.
 - PR-5/6 path-sensitive guards, stable bounded ranks, no-wrap checks.
-- PR-11 lazy codepoint index (documented deviation: not Mission width-class).
+- PR-11 lazy codepoint index (ratified permanent design; width-class storage rejected under T1.5).
 - PR-13 CI hardening (dynamic suite blocking, atomic/rawloop/UBSan/Valgrind/
   RC/HOF/halting/string jobs).
 - PR-14 function annotations, defunctionalization/tag verifiers, HOF
@@ -106,7 +112,7 @@ precondition/witness and PR-17 ownership limits.
 
 ## Known deviations / limits
 
-- PR-11 uses a lazy codepoint index, not Mission width-class storage.
+- PR-11's lazy codepoint index is the ratified permanent design; width-class storage is intentionally not implemented.
 - PR-14 retains the closure ABI instead of a tagged dispatcher; verifiers and
   the differential cover correctness.
 - PR-15 is an analysis pass with documented bigint/vector carve-outs.

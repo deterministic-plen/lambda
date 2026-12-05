@@ -186,6 +186,22 @@ class Lit(Node):
         return f"Lit({self.value!r})"
 
 
+class ListLit(Node):
+    """A flat list literal.
+
+    Large literals are kept flat so parsing/lowering are iterative; small
+    literals continue to use the historical nested ``cons`` lowering.
+    """
+    __slots__ = ("elements",)
+
+    def __init__(self, elements: List[Node], loc: Optional[Loc] = None) -> None:
+        super().__init__(loc)
+        self.elements = list(elements)
+
+    def __repr__(self) -> str:  # pragma: no cover - debug helper
+        return f"ListLit({len(self.elements)} elements)"
+
+
 class EnumLit(Node):
     """A nullary enum constructor value.
 
@@ -404,6 +420,8 @@ def _children(node: Node) -> List[Node]:
         return out
     if isinstance(node, Def):
         return [node.value]
+    if isinstance(node, ListLit):
+        return list(node.elements)
     if isinstance(node, DataCtor):
         return list(node.args)
     if isinstance(node, Lam):

@@ -14,11 +14,14 @@ predictable, and fast enough to sit underneath a coordinator such as
 > `--strict` no longer exists (strict checking is the default).  The language
 > now includes infix-style `match` arms, `Array<T>`/`#[...]` literals, string
 > indexing, `loop`/`recur`, inferred borrows, halting warnings, explicit world
-> objects and a framebuffer GUI library.  Fix status for the current review is
-> tracked in [`docs/PR-COMPLIANCE.md`](docs/PR-COMPLIANCE.md).
+> objects and a framebuffer GUI library.  The canonical status entry point is
+> [`docs/STATUS.md`](docs/STATUS.md): the current snapshot is
+> [`docs/MISSION-STATUS.md`](docs/MISSION-STATUS.md) and remaining limits are
+> in [`docs/P2-DEFERRED.md`](docs/P2-DEFERRED.md).  Historical review logs are
+> archived under [`docs/archive/`](docs/archive/README.md).
 >
-> **New here?** [`documentation.md`](documentation.md) is the short
-> motivation/syntax/example tour.
+> **New here?** [`documentation.md`](documentation.md) is a short index into the
+> canonical docs; the README below is the full guide.
 
 ```
 source .lambda (+ includes)
@@ -166,13 +169,23 @@ inc2 → (λx: Int. (+ x 1))            ; inferred Int
 inc3 → (λx: Int. (+ x 1) : Int)      ; explicit, trailing form
 ```
 
-The compiler also runs a warning-only termination analysis.  A direct recursive
-call is accepted when a bounded rank variable strictly decreases (for example
-`(<= n 0)` with `(f (- n 1))`, or `(empty? xs)` with `(f (tail xs))`); otherwise
-the compiler prints `warning: recursion in 'f' may not halt` and continues.
-The solver understands increasing counters bounded by a stable limit
-(`(>= i (arrayb-length a))` with `(loop (+ i 1))`), but not arbitrary rank
-functions.
+The compiler also runs a warning-only termination analysis (it is not a sound
+termination proof).  A direct recursive call is accepted when a bounded rank
+variable strictly decreases (for example `(<= n 0)` with `(f (- n 1))`, or
+`(empty? xs)` with `(f (tail xs))`); otherwise the compiler prints
+`warning: recursion in 'f' may not halt` and continues.  It understands
+increasing counters bounded by a stable limit (`(>= i (arrayb-length a))` with
+`(loop (+ i 1))`), but not arbitrary rank functions.  Later rounds extended
+it with structural size-change graphs (ADT pattern children and non-empty list
+tails), restricted per-function symbolic summaries for integer cursors, and
+one-sided integer preconditions; warnings name the violating call site and add
+a bounded replay-confirmed witness when one is found.  `--explain-halting`
+prints the per-function outcome.  Remaining limits: general
+difference-constraint summaries, mutual-SCC summaries/preconditions, integer
+ranks feeding size-change edges, and float/higher-order/non-tail witnesses —
+see [`docs/MISSION-STATUS.md`](docs/MISSION-STATUS.md) and
+[`docs/P2-DEFERRED.md`](docs/P2-DEFERRED.md).  The analysis never claims a
+false termination proof: unresolved loops stay warnings.
 
 Borrow inference is automatic for flat arrays: a parameter that is only
 inspected (never returned, stored or captured) is passed as a borrow, so the
@@ -488,7 +501,8 @@ interpretation.
 
 For FSMs, `(str-byte-at s i)`, `(str-at s i)`, or
 `(str-codepoint-at s i)` returns an Int.  `str->int` saturates on overflow and
-accepts trailing junk, with no failure signal (PR 3B).
+accepts trailing junk, with no failure signal (PR 3B); use
+`str->int-result` from `lib/string.lambda` when the difference matters.
 `member` / `in?` from `lib/list.lambda` are membership tests over finite lists:
 
 ```lambda
@@ -826,10 +840,9 @@ index returns an empty string, so a missing argument and an empty argument are
 indistinguishable (PR S11).
 
 `--data` enables `write-bytes`, `write-f64s`, `write-i64s` on stdout.  The
-`lib/stream.lambda` framing (`LMB1`) is used by
-[`tools/plot_svg.py`](tools/plot_svg.py) and
-[`tools/stream_plot.py`](tools/stream_plot.py) for static SVG/CSV export.  For
-interactive work use the universal WebGL viewer:
+`lib/stream.lambda` framing (`LMB1`) can be inspected with `tools/viewer.py`,
+or plotted directly in Lambda with `GUI` (`lib/GUI.lambda`, `examples/plotter.lambda`).
+For interactive work use the universal WebGL viewer:
 
 ```powershell
 python lambda.py simulations/euler.lambda -o euler.exe
@@ -933,6 +946,7 @@ python run_tests.py --list     # show discovered cases; prints the current count
 python run_tests.py tests/proofs # Lambda-only proof assistant corpus (docs/proofs.md)
 python tools/check_examples.py # compile every shipped program
 python tests/gui/check_gui.py  # headless GUI/PPM smoke test
+python tools/check_md_links.py # internal Markdown links (also a CI job)
 ```
 
 The suite compiles, runs and leak-checks every discovered case; successful runs
@@ -979,11 +993,17 @@ deliberately exercise the fallback pass `--allow-dynamic` explicitly.
   writes a PPM image (`LAMBDA_GUI_HEADLESS=1`).  Pi cannot yet pass a GUI value
   back through the worker protocol; it can invoke a plotter as a normal compiled
   program.  Button labels are reserved for the native text layer.
-* **`data` values are never reclaimed during execution** (PR F2): their arena
-  is process-lifetime, so long loops that build and drop many `data` values grow
-  memory even with `live=0`.  `data` construction inside `pmap` is rejected
-  because the arenas are not thread-safe.  A top-level `data` value prints its
-  internal arena index rather than a useful representation (PR F6).
+* **`data` arena rows are reference-counted and recycled for a conservative
+  subset** (PR F2; PR-17): fresh owned-local graphs whose fields are scalars or
+  RC-safe arena ADTs are dropped at last use and their rows return to a
+  per-arena free list, so a loop that builds and drops `data` values no longer
+  grows without bound for that subset.  Escaped/shared graphs, list/boxed-field
+  payloads, some accumulator-built chains, `pmap` arena allocation and
+  cross-thread arena growth are still not reclaimed (they leak safely to the
+  `LAMBDA_ARENA_MAX_ROWS` cap); `live=` does not count arena rows.  See
+  [`docs/arena-performance.md`](docs/arena-performance.md) and
+  [`docs/P2-DEFERRED.md`](docs/P2-DEFERRED.md).  Top-level `data` values print
+  their constructors and fields recursively (PR-10, fixes PR F6).
 * GPU support is a single-device `arrayf-pmap` backend for simple expressions;
   no multi-GPU and no domain-specific numerical primitives (once dispatched).
 * **This is not a sandbox.** Lambda/Pi execute trusted local code and can run
@@ -1004,9 +1024,9 @@ runtime.py           C runtime, RC, arrays, threads, CUDA bridge
 lib/                 standard libraries
 examples/            runnable programs
 bench/               cross-language benchmarks (results.* are generated)
-tools/               SVG plotting and stream readers
+tools/               verifiers, benchmarks, viewer, and diagnostics
 editors/             VS Code + Pygments support
-docs/                design notes, status, and PR compliance tracking
+docs/                design notes + current status (STATUS.md); archive/ keeps historical reviews
 Pi/                  Pi coordinator: runtime, frontend, workers, docs
 SECURITY.md          private vulnerability reporting policy
 ```
@@ -1024,8 +1044,9 @@ checkout).  A packaging split is future work; do not `pip install` this tree.
 
 Report vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md)
 (do not open a public issue).  The scope, design invariants and residual risks
-from the last audit are in [`SECURITY_REVIEW.md`](SECURITY_REVIEW.md) and
-[`docs/safety.md`](docs/safety.md).
+from the last audit are in [`docs/safety.md`](docs/safety.md); the historical
+pre-fix security review is archived at
+[`docs/archive/SECURITY_REVIEW.md`](docs/archive/SECURITY_REVIEW.md).
 
 ## License
 

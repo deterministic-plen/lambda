@@ -10,7 +10,8 @@ from __future__ import annotations
 from typing import Dict, Optional
 
 from lambda_ast import (
-    App, Binding, Block, Borrow, DataCtor, Def, EnumLit, If, Lam, Lit,
+    App, Binding, Block, Borrow, DataCtor, Def, EnumLit, If, Lam, ListLit,
+    Lit,
     LOCAL_DEF, Match, Node, PARAM, PRIM, RecordField, RecordLit, SumLit,
     TOP_DEF, Var, walk,
 )
@@ -94,6 +95,10 @@ class Resolver:
             return
 
         if isinstance(node, Lit):
+            return
+        if isinstance(node, ListLit):
+            for el in node.elements:
+                self.resolve(el, scope)
             return
         if isinstance(node, EnumLit):
             return
