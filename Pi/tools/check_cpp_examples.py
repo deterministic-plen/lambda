@@ -8,6 +8,7 @@ that the default CLI selects the C++ backend.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,7 @@ if not os.path.exists(os.path.join(LAMBDA_HOME, "lambda.py")):
 
 def run(name: str, expect: str, artifacts=()) -> None:
     out = os.path.join(tempfile.gettempdir(), "pi-cpp-check-" + name)
-    subprocess.run(["powershell", "-NoProfile", "-Command", f"if (Test-Path '{out}') {{ Remove-Item -Recurse -Force '{out}' }}"], check=False)
+    shutil.rmtree(out, ignore_errors=True)
     cmd = [PY, "-m", "pilang", "cpp", os.path.join("examples", name + ".pi"), "--out", out]
     p = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True,
                        env={**os.environ, "PYTHONPATH": ROOT,

@@ -133,13 +133,18 @@ jobs:
   dynamic-suite:
     name: Dynamic/boxed suite
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: python -m pip install --upgrade pip pyyaml
-      - run: python -u run_tests.py --dynamic | tee dynamic_output.txt
+      - name: Run dynamic suite
+        shell: bash
+        run: |
+          set -o pipefail
+          python -u run_tests.py --dynamic | tee dynamic_output.txt
       - if: always()
         uses: actions/upload-artifact@v4
         with:
