@@ -301,3 +301,46 @@ def test_pmap_workers_read_shared_arena_safely(tmp_path: Path) -> None:
     parallel = run_program(exe, {"LAMBDA_THREADS": "8"})
     assert parallel.returncode == 0, parallel.stderr
     assert parallel.stdout.strip() == serial.stdout.strip() == "8987"
+
+
+MUTUAL_UNSAFE_SOURCE = f"""data A = A0 | A1 (b: B, label: String)
+data B = B0 | B1 (a: A)
+
+mkb {ARROW} ({LAMBDA}n: Int. (B1 (A1 B0 "ok")))
+run {ARROW} ({LAMBDA}n: Int.
+  b {ARROW} (mkb n)
+  match b with B0: 0, B1 a: match a with A0: 0, A1 _ s: (str-len s))
+
+(run 1)
+"""
+
+RECORD_ESCAPE_SOURCE = f"""data Tree = Leaf | Node (value: Int, left: Tree, right: Tree)
+type Wrap = {{ tree: Tree, extra: Int }}
+
+wrap {ARROW} ({LAMBDA}t: Tree. {{ tree: t, extra: 7 }})
+unwrap_sum {ARROW} ({LAMBDA}w: Wrap.
+  match w.tree with Leaf: w.extra, Node v _ _: (+ v w.extra))
+
+run {ARROW} ({LAMBDA}n: Int.
+  t {ARROW} (Node n Leaf Leaf)
+  w {ARROW} (wrap t)
+  (unwrap_sum w))
+
+(run 35)
+"""
+
+
+def test_mutually_recursive_unsafe_adt_does_not_mark_partner_rc_safe(
+        tmp_path: Path) -> None:
+    exe = compile_program(MUTUAL_UNSAFE_SOURCE, tmp_path / "mutual_unsafe")
+    res = run_program(exe, {"LAMBDA_ARENA_STATS": "1"})
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "2"
+
+
+def test_record_wrapping_arena_row_prevents_premature_drop(
+        tmp_path: Path) -> None:
+    exe = compile_program(RECORD_ESCAPE_SOURCE, tmp_path / "record_escape")
+    res = run_program(exe)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "42"

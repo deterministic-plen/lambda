@@ -18,26 +18,61 @@ from errors import CompileError
 from parser import OP_CANON
 from runtime import RUNTIME_IR_DECLS
 from typecheck import (
-    BOX, F64, I64, TAdt, TArrayG, TCon, TEnum, TFun, TList, TRecord, TSum, prune,
-    rep_of,
+    BOX, F64, I64, TAdt, TArrayG, TCon, TEnum, TFun, TList, TRecord, TSum, TVar,
+    prune, rep_of,
 )
 
 from .common import ArenaCleanup, IRBuilder, Val, emit_release_ir, emit_retain_ir, is_bool_type
+
+_MISSING = object()
 
 
 class RcMixin:
     """Reference counting, boxing and PR-17 arena reclamation."""
 
-    def _type_mentions_arena_data(self, t) -> bool:
+    def _type_mentions_arena_data(
+            self, t, _seen: Optional[Set[str]] = None) -> bool:
+        if t is None:
+            return True
         t = prune(t)
-        if isinstance(t, TAdt):
-            return t.layout == "arena"
+        if isinstance(t, TVar):
+            return True
         if isinstance(t, TFun):
             return True
         if isinstance(t, TList):
-            return self._type_mentions_arena_data(t.elem)
+            return self._type_mentions_arena_data(t.elem, _seen)
         if isinstance(t, TArrayG):
-            return self._type_mentions_arena_data(t.elem)
+            return self._type_mentions_arena_data(t.elem, _seen)
+        if isinstance(t, TSum):
+            for _vname, _tag, fields in t.variants:
+                for _fname, ftype in fields:
+                    if self._type_mentions_arena_data(ftype, _seen):
+                        return True
+            return False
+        if isinstance(t, TRecord):
+            return any(
+                self._type_mentions_arena_data(ftype, _seen)
+                for _fname, ftype in t.fields
+            )
+        if isinstance(t, TAdt):
+            if t.layout == "arena":
+                return True
+            seen = set() if _seen is None else _seen
+            if t.name in seen:
+                return False
+            seen.add(t.name)
+            for arg in t.args:
+                if self._type_mentions_arena_data(arg, seen):
+                    return True
+            for vname, _tag, _raw_fields in t.variants:
+                info = t.variant(vname)
+                if info is None:
+                    continue
+                _vtag, fields = info
+                for _fname, ftype in fields:
+                    if self._type_mentions_arena_data(ftype, seen):
+                        return True
+            return False
         return False
 
     def _direct_children(self, node: Node) -> List[Node]:
@@ -218,30 +253,45 @@ class RcMixin:
             return None
         return rec
 
+    def _compute_arena_rc_safe(self) -> None:
+        """Greatest-fixpoint safety over all arena schemas."""
+        arena_recs = {
+            rec.name: rec
+            for rec in self.adt_schemas.values()
+            if rec.layout == "arena"
+        }
+        safe = {name: True for name in arena_recs}
+        changed = True
+        while changed:
+            changed = False
+            for name, rec in arena_recs.items():
+                if not safe[name]:
+                    continue
+                ok = True
+                for _variant, _tag, fields in rec.variants:
+                    for _fname, ftype in fields:
+                        ft = prune(ftype)
+                        if (type(ft) is TCon
+                                and ft.name in ("Int", "Bool", "Float")):
+                            continue
+                        child = self._canon_adt(ft)
+                        if (child is None or child.layout != "arena"
+                                or not safe.get(child.name, False)):
+                            ok = False
+                            break
+                    if not ok:
+                        break
+                if not ok:
+                    safe[name] = False
+                    changed = True
+        self.arena_rc_safe = safe
+
     def _arena_rc_safe(self, rec: TAdt) -> bool:
-        # Optimistic cycle assumption: a recursive reference that is still
-        # being checked is assumed safe; its own variant loop decides.
+        rec = rec._schema if rec._schema is not None else rec
         if rec.name in self.arena_rc_safe:
             return self.arena_rc_safe[rec.name]
-        if rec.name in self._arena_rc_inprogress:
-            return True
-        self._arena_rc_inprogress.add(rec.name)
-        ok = True
-        for _variant, _tag, fields in rec.variants:
-            for _fname, ftype in fields:
-                ft = prune(ftype)
-                if isinstance(ft, TCon) and ft.name in ("Int", "Bool", "Float"):
-                    continue
-                child = self._canon_adt(ft)
-                if (child is None or child.layout != "arena"
-                        or not self._arena_rc_safe(child)):
-                    ok = False
-                    break
-            if not ok:
-                break
-        self._arena_rc_inprogress.discard(rec.name)
-        self.arena_rc_safe[rec.name] = ok
-        return ok
+        self._compute_arena_rc_safe()
+        return self.arena_rc_safe.get(rec.name, False)
 
     def _direct_lam(self, node: Node) -> Optional[Lam]:
         if isinstance(node, Var) and node.binding is not None:
@@ -291,8 +341,8 @@ class RcMixin:
         rec = self._arena_rc_type(node.type) if node.type is not None else None
         if rec is None:
             return None
-        cached = self._owned_expr_memo.get(id(node), None)
-        if cached is not None:
+        cached = self._owned_expr_memo.get(id(node), _MISSING)
+        if cached is not _MISSING:
             return cached
         result: Optional[TAdt] = None
         if isinstance(node, DataCtor):
@@ -327,7 +377,9 @@ class RcMixin:
             lam = self._direct_lam(head)
             if (lam is not None and len(args) == self._lam_arity(lam)
                     and self.owned_return_fns.get(id(lam), False)):
-                result = rec
+                callee_rec = self._arena_rc_type(lam.body.type)
+                if callee_rec is not None and callee_rec.name == rec.name:
+                    result = rec
         self._owned_expr_memo[id(node)] = result
         return result
 
@@ -343,8 +395,9 @@ class RcMixin:
         if isinstance(node, Var):
             return self._nullary_ctor_rec(node) is not None
         if isinstance(node, Match):
-            return all(self._tail_owned_expr(arm)
-                       for _pat, arm in node.arms)
+            return bool(node.arms) and all(
+                self._tail_owned_expr(arm) for _pat, arm in node.arms
+            )
         if isinstance(node, App):
             if self._ctor_app_rec(node) is not None:
                 return True
@@ -489,9 +542,7 @@ class RcMixin:
         self.arena_rc_safe = {}
         self._arena_rc_inprogress = set()
         self._owned_expr_memo = {}
-        for rec in self.adt_schemas.values():
-            if rec.layout == "arena":
-                self._arena_rc_safe(rec)
+        self._compute_arena_rc_safe()
         self._compute_owned_return_fns(program)
 
     def _emit_cleanup_entry(self, entry) -> None:

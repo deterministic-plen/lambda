@@ -655,15 +655,19 @@ class DriverMixin:
             else:
                 val = self.ensure_owned(val)
                 self.emit_inst(f"store %Value* {val.name}, %Value** {gname}")
-            if (rep == I64 and isinstance(d.value, DataCtor)
-                    and not d.value.args
-                    and self._arena_rc_type(d.value.type) is not None):
-                # Nullary constructors are shared singletons: mark the row
-                # immortal so retain/release never recycle program-lifetime
-                # data that other values keep referencing.
+            top_arena_rec = (
+                self._arena_rc_type(d.value.type)
+                if (rep == I64 and not self.dynamic and d.value.type is not None)
+                else None
+            )
+            if (top_arena_rec is not None
+                    and top_arena_rec.name in self.adt_arenas):
+                # Top-level arena values (both nullary constructor singletons
+                # and constructed globals) live for the full program: mark
+                # their root row immortal so retain/release never recycle them.
                 areg = self.new_reg()
                 self.emit_inst(
-                    f"{areg} = load %AdtArena*, %AdtArena** {self.adt_arenas[d.value.data_name]}")
+                    f"{areg} = load %AdtArena*, %AdtArena** {self.adt_arenas[top_arena_rec.name]}")
                 self.emit_inst(
                     f"call void @lambda_arena_make_immortal(%AdtArena* {areg}, i64 {val.name})")
 

@@ -18,6 +18,8 @@ static void arena_unlock(AdtArena *a) { (void)a; }
 #define LAMBDA_ARENA_INITIAL_ROWS 1024
 #define LAMBDA_ARENA_INITIAL_EDGES 1024
 #define LAMBDA_ARENA_FRAME_LIMIT_DEFAULT 4096
+#define LAMBDA_ARENA_RC_IMMORTAL (-1)
+#define LAMBDA_ARENA_RC_FREED    (-2)
 
 int64_t lambda_arena_row_limit = 0;
 
@@ -82,6 +84,7 @@ AdtArena *lambda_arena_new(int64_t width) {
     a->width = width;
     a->words = (uint64_t *)xmalloc((size_t)a->cap * (size_t)(width + 1) * sizeof(uint64_t));
     a->rcs = (int64_t *)xmalloc((size_t)a->cap * sizeof(int64_t));
+    memset(a->rcs, 0, (size_t)a->cap * sizeof(int64_t));
     a->edge_cap = LAMBDA_ARENA_INITIAL_EDGES;
     a->edges = (uint64_t *)xmalloc((size_t)a->edge_cap * sizeof(uint64_t));
     a->free_head = -1;
@@ -108,8 +111,11 @@ static void arena_resize(AdtArena *a, int64_t cap) {
     if (!words) fail("out of memory growing ADT arena");
     a->words = words;
 #endif
+    if ((uint64_t)cap > (uint64_t)SIZE_MAX / sizeof(int64_t))
+        fail("out of memory growing ADT arena refcounts");
     int64_t *rcs = (int64_t *)xmalloc((size_t)cap * sizeof(int64_t));
     memcpy(rcs, a->rcs, (size_t)a->cap * sizeof(int64_t));
+    memset(rcs + a->cap, 0, (size_t)(cap - a->cap) * sizeof(int64_t));
     free(a->rcs);
     a->rcs = rcs;
     a->cap = cap;
@@ -188,11 +194,11 @@ void lambda_arena_retain(AdtArena *a, int64_t id) {
         arena_unlock(a);
         fail("ADT arena retain out of bounds");
     }
-    if (a->rcs[id] < 0) {
+    if (a->rcs[id] == LAMBDA_ARENA_RC_IMMORTAL) {
         arena_unlock(a);
         return;
     }
-    if (a->rcs[id] == 0) {
+    if (a->rcs[id] <= 0) {
         arena_unlock(a);
         fail("ADT arena row retained after it was freed");
     }
@@ -207,7 +213,11 @@ void lambda_arena_make_immortal(AdtArena *a, int64_t id) {
         arena_unlock(a);
         fail("ADT arena immortal id out of bounds");
     }
-    a->rcs[id] = -1;
+    if (a->rcs[id] == 0 || a->rcs[id] == LAMBDA_ARENA_RC_FREED) {
+        arena_unlock(a);
+        fail("ADT arena row made immortal after it was freed");
+    }
+    a->rcs[id] = LAMBDA_ARENA_RC_IMMORTAL;
     arena_unlock(a);
 }
 
@@ -218,11 +228,11 @@ int64_t lambda_arena_dec(AdtArena *a, int64_t id) {
         arena_unlock(a);
         fail("ADT arena release out of bounds");
     }
-    if (a->rcs[id] < 0) {
+    if (a->rcs[id] == LAMBDA_ARENA_RC_IMMORTAL) {
         arena_unlock(a);
         return 0;
     }
-    if (a->rcs[id] == 0) {
+    if (a->rcs[id] <= 0) {
         arena_unlock(a);
         fail("ADT arena row released after it was freed");
     }
@@ -235,6 +245,22 @@ int64_t lambda_arena_dec(AdtArena *a, int64_t id) {
 void lambda_arena_reclaim(AdtArena *a, int64_t id) {
     if (!a) fail("null ADT arena");
     arena_lock(a);
+    if (id < 0 || id >= a->count) {
+        arena_unlock(a);
+        fail("ADT arena reclaim out of bounds");
+    }
+    if (a->rcs[id] == LAMBDA_ARENA_RC_FREED) {
+        arena_unlock(a);
+        fail("ADT arena row reclaimed after it was already freed");
+    }
+    if (a->rcs[id] == LAMBDA_ARENA_RC_IMMORTAL) {
+        arena_unlock(a);
+        fail("ADT arena immortal row cannot be reclaimed");
+    }
+    if (a->rcs[id] > 0) {
+        arena_unlock(a);
+        fail("ADT arena row reclaimed while still live");
+    }
     int64_t row_bytes = (a->width + 2) * (int64_t)sizeof(uint64_t);
     a->reclaim_count++;
     if (a->frame_limit > 0 && row_bytes > a->frame_limit) {
@@ -245,7 +271,7 @@ void lambda_arena_reclaim(AdtArena *a, int64_t id) {
         a->free_head = id;
         a->free_count++;
     }
-    a->rcs[id] = 0;
+    a->rcs[id] = LAMBDA_ARENA_RC_FREED;
     arena_unlock(a);
 }
 
@@ -319,6 +345,10 @@ void lambda_arena_set(AdtArena *a, int64_t id, int64_t slot, uint64_t value) {
         arena_unlock(a);
         fail("ADT arena set out of bounds");
     }
+    if (a->rcs[id] == LAMBDA_ARENA_RC_FREED) {
+        arena_unlock(a);
+        fail("ADT arena set on freed row");
+    }
     a->words[(size_t)id * (size_t)(a->width + 1) + (size_t)slot + 1] = value;
     arena_unlock(a);
 }
@@ -329,6 +359,10 @@ uint64_t lambda_arena_get(AdtArena *a, int64_t id, int64_t slot) {
     if (id < 0 || id >= a->count || slot < 0 || slot >= a->width) {
         arena_unlock(a);
         fail("ADT arena get out of bounds");
+    }
+    if (a->rcs[id] == LAMBDA_ARENA_RC_FREED) {
+        arena_unlock(a);
+        fail("ADT arena get on freed row");
     }
     uint64_t value = a->words[(size_t)id * (size_t)(a->width + 1) + (size_t)slot + 1];
     arena_unlock(a);
@@ -346,6 +380,10 @@ int64_t lambda_arena_tag(AdtArena *a, int64_t id) {
     if (id < 0 || id >= a->count) {
         arena_unlock(a);
         fail("ADT arena tag out of bounds");
+    }
+    if (a->rcs[id] == LAMBDA_ARENA_RC_FREED) {
+        arena_unlock(a);
+        fail("ADT arena tag on freed row");
     }
     int64_t tag = (int64_t)a->words[(size_t)id * (size_t)(a->width + 1)];
     arena_unlock(a);
@@ -435,11 +473,13 @@ static void arena_drop_push(AdtArena *a, ArenaFreeStep step, int64_t id) {
 
 void lambda_arena_enqueue_drop(AdtArena *a, void *step_raw, int64_t id) {
     if (!a) fail("null ADT arena");
+    if (!step_raw) fail("null ADT arena drop step");
     arena_drop_push(a, (ArenaFreeStep)step_raw, id);
 }
 
 void lambda_arena_drop(AdtArena *a, void *step_raw, int64_t id) {
     if (!a) return;
+    if (!step_raw) fail("null ADT arena drop step");
     ArenaFreeStep step = (ArenaFreeStep)step_raw;
     ArenaDropWork *w = arena_drop_work_slot();
     if (w->busy) {

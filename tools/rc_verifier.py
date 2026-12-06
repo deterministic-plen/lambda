@@ -73,11 +73,35 @@ from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 VALUE_TYPE = "%Value"
 VALUE_PTR = "%Value*"
+ARENA_TYPE = "%AdtArena"
+ARENA_PTR = "%AdtArena*"
 
 RETAIN = "@lambda_retain"
 RELEASE = "@lambda_release"
 RELEASE_ZERO = "@lambda_release_zero"
 CHECK_FUNCTION = "@lambda_check_function"
+
+ARENA_ALLOC_CALLS = {
+    "@lambda_arena_alloc",
+    "@lambda_arena_alloc1",
+    "@lambda_arena_alloc2",
+    "@lambda_arena_alloc3",
+    "@lambda_arena_alloc4",
+}
+ARENA_RETAIN = "@lambda_arena_retain"
+ARENA_DEC = "@lambda_arena_dec"
+ARENA_RECLAIM = "@lambda_arena_reclaim"
+ARENA_MAKE_IMMORTAL = "@lambda_arena_make_immortal"
+ARENA_DROP = "@lambda_arena_drop"
+ARENA_ENQUEUE_DROP = "@lambda_arena_enqueue_drop"
+ARENA_RC_CALLS: Dict[str, int] = {
+    ARENA_RETAIN: 2,
+    ARENA_DEC: 2,
+    ARENA_RECLAIM: 2,
+    ARENA_MAKE_IMMORTAL: 2,
+    ARENA_DROP: 3,
+    ARENA_ENQUEUE_DROP: 3,
+}
 
 #: Explicit dup/drop calls handled by the ownership analysis: callee -> kind
 #: recorded in reports.  ``lambda_release_zero`` is deliberately excluded: it
@@ -1015,6 +1039,7 @@ class RcVerifier:
             self._check_closure_guards(fn)
             if not fn.inline_problems:
                 self._check_ownership(fn)
+            self._check_arena_ownership(fn)
         self._check_null_closures()
         return self.report
 
@@ -1065,6 +1090,8 @@ class RcVerifier:
                     self._check_rc_call(fn, bb, inst)
                 elif inst.call.direct and inst.call.callee == CHECK_FUNCTION:
                     self._check_check_function(fn, bb, inst)
+                elif inst.call.direct and inst.call.callee in ARENA_RC_CALLS:
+                    self._check_arena_rc_call(fn, bb, inst)
 
     def _check_inline_rc(self, fn: Function, bb: BasicBlock,
                          inst: Instruction) -> None:
@@ -1169,6 +1196,105 @@ class RcVerifier:
             self._add_violation(Finding(
                 kind="operand-shape",
                 message=f"{CHECK_FUNCTION}: {problem}",
+                function=fn.name, block=bb.name, line=inst.line,
+                instruction=inst.raw))
+
+    def _arena_ptr_problem(self, fn: Function, op: Operand) -> Optional[str]:
+        if op.type != ARENA_PTR:
+            return f"arena operand is typed {op.type!r}, expected {ARENA_PTR!r}"
+        if op.is_null or op.value is None:
+            return f"arena operand {op.raw!r} is null or not an SSA value/global"
+        if op.value.startswith("%"):
+            if not fn.is_local(op.value):
+                return f"arena operand {op.value} is not defined in function {fn.name}"
+            known = fn.def_types.get(op.value, fn.param_type(op.value))
+            if known is not None and known != ARENA_PTR:
+                return f"arena operand {op.value} has type {known}, expected {ARENA_PTR}"
+            return None
+        if op.value.startswith("@"):
+            storage = self.module.globals.get(op.value)
+            if storage is None:
+                return f"arena operand {op.value} is not a module global"
+            if storage != ARENA_TYPE:
+                return (f"arena operand {op.value} has storage type {storage}; "
+                        f"its address is not a {ARENA_PTR}")
+            return None
+        return f"arena operand {op.raw!r} is not an SSA value or global"
+
+    def _arena_id_problem(self, fn: Function, op: Operand) -> Optional[str]:
+        if op.type != "i64":
+            return f"row id operand is typed {op.type!r}, expected 'i64'"
+        raw = op.raw.strip()
+        if raw in ("undef", "poison", "null"):
+            return f"row id operand {op.raw!r} is invalid"
+        if op.value is not None and op.value.startswith("%"):
+            if not fn.is_local(op.value):
+                return f"row id operand {op.value} is not defined in function {fn.name}"
+            known = fn.def_types.get(op.value, fn.param_type(op.value))
+            if known is not None and known != "i64":
+                return f"row id operand {op.value} has type {known}, expected 'i64'"
+            return None
+        try:
+            val = int(raw, 10)
+        except ValueError:
+            return f"row id operand {op.raw!r} is not an i64 SSA register or integer"
+        if val < 0:
+            return f"row id operand {val} is negative"
+        return None
+
+    def _arena_step_problem(self, fn: Function, op: Operand) -> Optional[str]:
+        if op.type != "i8*":
+            return f"drop step operand is typed {op.type!r}, expected 'i8*'"
+        if op.is_null or op.raw.strip() in ("undef", "poison", "null"):
+            return f"drop step operand {op.raw!r} is null or undefined"
+        if op.value is not None and op.value.startswith("%"):
+            if not fn.is_local(op.value):
+                return f"drop step operand {op.value} is not defined in function {fn.name}"
+            return None
+        if op.raw.strip().startswith("bitcast"):
+            return None
+        if op.value is not None and op.value.startswith("@"):
+            return None
+        return f"drop step operand {op.raw!r} is not a valid callback pointer"
+
+    def _check_arena_rc_call(self, fn: Function, bb: BasicBlock,
+                             inst: Instruction) -> None:
+        call = inst.call
+        assert call is not None
+        expected_arity = ARENA_RC_CALLS[call.callee]
+        if len(call.args) != expected_arity:
+            self._add_violation(Finding(
+                kind="operand-shape",
+                message=(f"{call.callee} expects {expected_arity} operands, "
+                         f"got {len(call.args)}"),
+                function=fn.name, block=bb.name, line=inst.line,
+                instruction=inst.raw))
+            return
+        arena_err = self._arena_ptr_problem(fn, call.args[0])
+        if arena_err is not None:
+            self._add_violation(Finding(
+                kind="operand-shape",
+                message=f"{call.callee}: {arena_err}",
+                function=fn.name, block=bb.name, line=inst.line,
+                instruction=inst.raw))
+            return
+        if expected_arity == 3:
+            step_err = self._arena_step_problem(fn, call.args[1])
+            if step_err is not None:
+                self._add_violation(Finding(
+                    kind="operand-shape",
+                    message=f"{call.callee}: {step_err}",
+                    function=fn.name, block=bb.name, line=inst.line,
+                    instruction=inst.raw))
+                return
+            id_op = call.args[2]
+        else:
+            id_op = call.args[1]
+        id_err = self._arena_id_problem(fn, id_op)
+        if id_err is not None:
+            self._add_violation(Finding(
+                kind="operand-shape",
+                message=f"{call.callee}: {id_err}",
                 function=fn.name, block=bb.name, line=inst.line,
                 instruction=inst.raw))
 
@@ -1519,6 +1645,205 @@ class RcVerifier:
                     function=fn.name, block=bb.name, line=inst.line,
                     instruction=inst.raw))
         state[ptr] = {self._dec(c) for c in current}
+
+    # -- conservative arena-RC ownership analysis ------------------------
+
+    def _check_arena_ownership(self, fn: Function) -> None:
+        if not fn.blocks:
+            return
+        has_arena_rc = any(
+            inst.call is not None and inst.call.direct
+            and (inst.call.callee in ARENA_RC_CALLS
+                 or inst.call.callee in ARENA_ALLOC_CALLS)
+            for bb in fn.blocks for inst in bb.instrs
+        )
+        if not has_arena_rc:
+            return
+        in_counts: Dict[str, Dict[str, FrozenSet[int]]] = {
+            bb.name: {} for bb in fn.blocks
+        }
+        out_counts: Dict[str, Dict[str, FrozenSet[int]]] = {
+            bb.name: {} for bb in fn.blocks
+        }
+        in_reclaimed: Dict[str, FrozenSet[str]] = {
+            bb.name: frozenset() for bb in fn.blocks
+        }
+        out_reclaimed: Dict[str, FrozenSet[str]] = {
+            bb.name: frozenset() for bb in fn.blocks
+        }
+        visited: Set[str] = set()
+        worklist: List[str] = [fn.blocks[0].name]
+        steps = 0
+        max_steps = max(256, len(fn.blocks) * 24)
+        while worklist and steps < max_steps:
+            steps += 1
+            bname = worklist.pop(0)
+            bb = fn.block_map[bname]
+            counts = {r: set(cs) for r, cs in in_counts[bname].items()}
+            recl = set(in_reclaimed[bname])
+            new_c, new_r = self._transfer_arena(
+                fn, bb, counts, recl, out_counts, out_reclaimed, record=False)
+            if (bname not in visited
+                    or new_c != out_counts[bname]
+                    or new_r != out_reclaimed[bname]):
+                visited.add(bname)
+                out_counts[bname] = new_c
+                out_reclaimed[bname] = new_r
+                for succ in bb.successors:
+                    if succ not in fn.block_map:
+                        continue
+                    changed = self._merge_into(in_counts[succ], new_c)
+                    merged_r = in_reclaimed[succ] | new_r
+                    if merged_r != in_reclaimed[succ]:
+                        in_reclaimed[succ] = merged_r
+                        changed = True
+                    if (changed or succ not in visited) and succ not in worklist:
+                        worklist.append(succ)
+        for bb in fn.blocks:
+            if bb.name not in visited:
+                continue
+            counts = {r: set(cs) for r, cs in in_counts[bb.name].items()}
+            recl = set(in_reclaimed[bb.name])
+            self._transfer_arena(
+                fn, bb, counts, recl, out_counts, out_reclaimed, record=True)
+
+    def _transfer_arena(
+            self, fn: Function, bb: BasicBlock,
+            counts: Dict[str, Set[int]],
+            reclaimed: Set[str],
+            out_counts: Dict[str, Dict[str, FrozenSet[int]]],
+            out_reclaimed: Dict[str, FrozenSet[str]],
+            *, record: bool,
+    ) -> Tuple[Dict[str, FrozenSet[int]], FrozenSet[str]]:
+        for inst in bb.instrs:
+            if inst.phi_incoming is not None and inst.result is not None:
+                if inst.result_type == "i64":
+                    reclaimed.discard(inst.result)
+                    tracked = True
+                    merged: Set[int] = set()
+                    any_recl = False
+                    for value, label in inst.phi_incoming:
+                        if value in out_reclaimed.get(label, frozenset()):
+                            any_recl = True
+                        cs = out_counts.get(label, {}).get(value)
+                        if cs is None:
+                            tracked = False
+                        else:
+                            merged |= cs
+                    if any_recl:
+                        reclaimed.add(inst.result)
+                    if tracked and merged:
+                        counts[inst.result] = merged
+                    else:
+                        counts.pop(inst.result, None)
+                continue
+            if inst.call is not None and inst.call.direct:
+                call = inst.call
+                callee = call.callee
+                if callee in ARENA_ALLOC_CALLS and inst.result is not None:
+                    counts[inst.result] = {1}
+                    reclaimed.discard(inst.result)
+                    continue
+                if callee in ARENA_RC_CALLS:
+                    expected = ARENA_RC_CALLS[callee]
+                    if len(call.args) == expected:
+                        row = call.args[expected - 1].value
+                        if row is not None and row.startswith("%"):
+                            if callee == ARENA_RETAIN:
+                                if row in reclaimed:
+                                    if record:
+                                        self._add_violation(Finding(
+                                            kind="double-drop",
+                                            message=(f"arena retain of {row} "
+                                                     "after it was reclaimed"),
+                                            function=fn.name, block=bb.name,
+                                            line=inst.line,
+                                            instruction=inst.raw))
+                                elif row in counts:
+                                    if 0 in counts[row] and record:
+                                        self._add_violation(Finding(
+                                            kind="double-drop",
+                                            message=(f"arena retain of {row} "
+                                                     "when no tracked reference "
+                                                     "is left"),
+                                            function=fn.name, block=bb.name,
+                                            line=inst.line,
+                                            instruction=inst.raw))
+                                    counts[row] = {
+                                        self._inc(c) for c in counts[row]
+                                    }
+                            elif callee in (ARENA_DROP, ARENA_DEC):
+                                if row in reclaimed:
+                                    if record:
+                                        self._add_violation(Finding(
+                                            kind="double-drop",
+                                            message=(f"{callee} on {row} after "
+                                                     "it was reclaimed"),
+                                            function=fn.name, block=bb.name,
+                                            line=inst.line,
+                                            instruction=inst.raw))
+                                elif row in counts:
+                                    if 0 in counts[row] and record:
+                                        self._add_violation(Finding(
+                                            kind="double-drop",
+                                            message=(f"{callee} on {row} when "
+                                                     "no tracked arena "
+                                                     "reference is left"),
+                                            function=fn.name, block=bb.name,
+                                            line=inst.line,
+                                            instruction=inst.raw))
+                                    counts[row] = {
+                                        self._dec(c) for c in counts[row]
+                                    }
+                            elif callee == ARENA_RECLAIM:
+                                if row in reclaimed and record:
+                                    self._add_violation(Finding(
+                                        kind="double-drop",
+                                        message=(f"double reclaim of arena row "
+                                                 f"{row}"),
+                                        function=fn.name, block=bb.name,
+                                        line=inst.line,
+                                        instruction=inst.raw))
+                                reclaimed.add(row)
+                                if row in counts:
+                                    counts[row] = {0}
+                            elif callee == ARENA_MAKE_IMMORTAL:
+                                if row in reclaimed and record:
+                                    self._add_violation(Finding(
+                                        kind="double-drop",
+                                        message=(f"immortalizing arena row "
+                                                 f"{row} after it was reclaimed"),
+                                        function=fn.name, block=bb.name,
+                                        line=inst.line,
+                                        instruction=inst.raw))
+                                counts.pop(row, None)
+                    if inst.result is not None:
+                        counts.pop(inst.result, None)
+                        reclaimed.discard(inst.result)
+                    continue
+            if inst.result is not None:
+                counts.pop(inst.result, None)
+                reclaimed.discard(inst.result)
+            if inst.opcode == "ret":
+                ret_val = inst.rhs.split()
+                if ret_val and ret_val[0] == "ret":
+                    ret_val = ret_val[1:]
+                if len(ret_val) >= 2 and ret_val[0] == "i64":
+                    value = ret_val[1]
+                    if value.startswith("%"):
+                        if (value in reclaimed
+                                or (value in counts and 0 in counts[value])):
+                            if record:
+                                self._add_violation(Finding(
+                                    kind="return-after-drop",
+                                    message=(f"returns arena row {value} after "
+                                             "it was dropped or reclaimed"),
+                                    function=fn.name, block=bb.name,
+                                    line=inst.line, instruction=inst.raw))
+        return (
+            {r: frozenset(cs) for r, cs in counts.items()},
+            frozenset(reclaimed),
+        )
 
     # -- interprocedural null-closure check ------------------------------
 

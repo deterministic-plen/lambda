@@ -433,3 +433,93 @@ def test_non_ir_file_fails_cleanly(tmp_path: Path) -> None:
     proc = _run_verifier(str(path))
     assert proc.returncode == 2
     assert proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Arena RC checks
+# ---------------------------------------------------------------------------
+
+ARENA_IR_HEADER = """\
+%Value = type { i32, i32, i64, i8* }
+%AdtArena = type { i64, i64, i64, i64*, i64, i64, i64*, i64*, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64**, i64, i64, i64**, i32 }
+
+@g_arena = internal global %AdtArena* null
+
+declare i64 @lambda_arena_alloc(%AdtArena*, i64)
+declare void @lambda_arena_retain(%AdtArena*, i64)
+declare i64 @lambda_arena_dec(%AdtArena*, i64)
+declare void @lambda_arena_reclaim(%AdtArena*, i64)
+declare void @lambda_arena_make_immortal(%AdtArena*, i64)
+declare void @lambda_arena_drop(%AdtArena*, i8*, i64)
+declare void @free_step(%AdtArena*, i64)
+"""
+
+
+def test_arena_balanced_retain_and_drop_verifies(tmp_path: Path) -> None:
+    ir = ARENA_IR_HEADER + """
+define i64 @ok(%AdtArena* %a) {
+entry:
+  %id = call i64 @lambda_arena_alloc(%AdtArena* %a, i64 1)
+  call void @lambda_arena_retain(%AdtArena* %a, i64 %id)
+  %step = bitcast void (%AdtArena*, i64)* @free_step to i8*
+  call void @lambda_arena_drop(%AdtArena* %a, i8* %step, i64 %id)
+  call void @lambda_arena_drop(%AdtArena* %a, i8* %step, i64 %id)
+  ret i64 0
+}
+"""
+    path = _write_ir(tmp_path, "arena_ok.ll", ir)
+    proc = _run_verifier(str(path), "--strict")
+    assert proc.returncode == 0, proc.stdout
+
+
+def test_arena_double_drop_is_rejected(tmp_path: Path) -> None:
+    ir = ARENA_IR_HEADER + """
+define i64 @bad_drop(%AdtArena* %a) {
+entry:
+  %id = call i64 @lambda_arena_alloc(%AdtArena* %a, i64 1)
+  %step = bitcast void (%AdtArena*, i64)* @free_step to i8*
+  call void @lambda_arena_drop(%AdtArena* %a, i8* %step, i64 %id)
+  call void @lambda_arena_drop(%AdtArena* %a, i8* %step, i64 %id)
+  ret i64 0
+}
+"""
+    path = _write_ir(tmp_path, "arena_double_drop.ll", ir)
+    proc = _run_verifier(str(path), "--json")
+    assert proc.returncode == 1, proc.stdout
+    data = json.loads(proc.stdout)
+    assert any(v["kind"] == "double-drop" for v in data["violations"])
+
+
+def test_arena_double_reclaim_is_rejected(tmp_path: Path) -> None:
+    ir = ARENA_IR_HEADER + """
+define void @bad_reclaim(%AdtArena* %a, i64 %id) {
+entry:
+  call void @lambda_arena_reclaim(%AdtArena* %a, i64 %id)
+  call void @lambda_arena_reclaim(%AdtArena* %a, i64 %id)
+  ret void
+}
+"""
+    path = _write_ir(tmp_path, "arena_double_reclaim.ll", ir)
+    proc = _run_verifier(str(path), "--json")
+    assert proc.returncode == 1, proc.stdout
+    data = json.loads(proc.stdout)
+    assert any(v["kind"] == "double-drop" for v in data["violations"])
+
+
+def test_arena_null_operand_and_return_after_drop_rejected(
+        tmp_path: Path) -> None:
+    ir = ARENA_IR_HEADER + """
+define i64 @bad_ops(%AdtArena* %a) {
+entry:
+  %id = call i64 @lambda_arena_alloc(%AdtArena* %a, i64 1)
+  call void @lambda_arena_drop(%AdtArena* %a, i8* null, i64 %id)
+  ret i64 %id
+}
+"""
+    path = _write_ir(tmp_path, "arena_bad_ops.ll", ir)
+    proc = _run_verifier(str(path), "--json")
+    assert proc.returncode == 1, proc.stdout
+    data = json.loads(proc.stdout)
+    kinds = {v["kind"] for v in data["violations"]}
+    assert "operand-shape" in kinds
+    assert "return-after-drop" in kinds
